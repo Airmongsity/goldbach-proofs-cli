@@ -62,6 +62,12 @@ from .recovery import (
     run_workbench,
     workbench_request,
 )
+from .heartbeat import (
+    DEFAULT_HEARTBEAT_INTERVAL,
+    renew_task_report,
+    report_task,
+    run_heartbeat_loop,
+)
 
 
 def main():
@@ -84,12 +90,23 @@ def main():
     prepare = modes.add_parser("prepare", help="read a task's file, frozen target and Lean template")
     prepare.add_argument("gap")
     prepare.add_argument("--kind", choices=("prove", "cut", "refute"), default="prove")
-    report = modes.add_parser("report", help="show that you are working on this task")
+    report = modes.add_parser("report", help="show that you are working on this task (auto-switches on 409 by default)")
     report.add_argument("gap")
-    report.add_argument("--replace", type=int, metavar="LEASE_ID", help="switch your current report to this task")
-    renew = modes.add_parser("renew-report", help="renew your current task report")
-    renew.add_argument("lease_id", type=int)
-    for sub in (prepare, report, renew):
+    report.add_argument("--replace", type=int, metavar="LEASE_ID", help="switch a specific report lease to this task")
+    report.add_argument("--no-replace", action="store_true", help="fail with 409 instead of auto-switching if already reporting another task")
+    report.add_argument("--watch", action="store_true", help="keep renewing this report in a self-healing loop")
+    report.add_argument("--interval", type=int, default=DEFAULT_HEARTBEAT_INTERVAL, help="renew interval in seconds for --watch (default: 60)")
+    renew = modes.add_parser("renew-report", help="renew your current task report (self-heals on 410 using saved or --gap task ID)")
+    renew.add_argument("lease_id", nargs="?", type=int, help="lease ID to renew (defaults to latest saved report)")
+    renew.add_argument("--gap", help="task ID for automatic re-registration if the lease expired")
+    renew.add_argument("--no-recover", action="store_true", help="fail with 410 instead of auto-recovering expired leases")
+    renew.add_argument("--replace", action="store_true", help="allow recovery to switch away from another active task")
+    heartbeat_cmd = modes.add_parser("heartbeat", help="run a self-healing display heartbeat loop (optionally wrapping a foreground worker)")
+    heartbeat_cmd.add_argument("gap")
+    heartbeat_cmd.add_argument("--interval", type=int, default=DEFAULT_HEARTBEAT_INTERVAL, help="renew interval in seconds (default: 60)")
+    heartbeat_cmd.add_argument("--no-replace", action="store_true", help="fail instead of auto-switching if already reporting another task")
+    heartbeat_cmd.add_argument("worker", nargs=argparse.REMAINDER, help="optional foreground worker command after --")
+    for sub in (prepare, report, renew, heartbeat_cmd):
         sub.add_argument("--problem", help="research desk slug")
     listing = modes.add_parser("tasks", help="list available tasks without making a claim")
     listing.add_argument("--problem", default="goldbach", help="problem slug, e.g. twin-primes")
@@ -266,26 +283,77 @@ def main():
             raise SystemExit(rc)
         return
     direct = args.action in ("submit", "status", "cancel") and args.gap is not None
-    if direct or args.action in ("prepare", "report", "renew-report"):
+    if direct or args.action in ("prepare", "report", "renew-report", "heartbeat"):
         ident = getattr(args, "gap", None)
         if ident is not None and not GAP_ID.fullmatch(ident):
             parser.error("invalid Goldbach lemma ID")
-        args.problem = infer_problem_for_gap(ident, args.problem)
-        if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", args.problem):
-            parser.error("Provide a valid problem slug.")
+        if args.action == "renew-report" and args.problem is None and ident is None:
+            resolved_problem = None
+        else:
+            args.problem = infer_problem_for_gap(ident, args.problem)
+            if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", args.problem):
+                parser.error("Provide a valid problem slug.")
+            resolved_problem = args.problem
         if args.action == "prepare":
             gap = prepared_task(ident, args.kind, args.problem, "HEAD")
             print(json.dumps({"gap": gap, "template": template_text(gap, args.kind)}, ensure_ascii=False, indent=2))
             return
-        if args.action in ("report", "renew-report"):
-            auth_pass = ensure_contributor_pass(args.problem, authenticated_login())
-            if args.action == "renew-report":
-                operation, body = "renew", {"lease_id": args.lease_id}
-            elif args.replace is not None:
-                operation, body = "switch", {"gap": ident, "lease_id": args.replace}
-            else:
-                operation, body = "register", {"gap": ident}
-            print(json.dumps(desk(f"display-{operation}", body, problem=args.problem, auth_pass=auth_pass)))
+        if args.action == "report":
+            handle = authenticated_login()
+            auth_pass = ensure_contributor_pass(args.problem, handle)
+            if args.watch:
+                rc = run_heartbeat_loop(
+                    ident,
+                    problem=args.problem,
+                    handle=handle,
+                    auth_pass_fn=lambda: ensure_contributor_pass(args.problem, handle),
+                    interval=args.interval,
+                    auto_replace=not args.no_replace,
+                )
+                if rc:
+                    raise SystemExit(rc)
+                return
+            res = report_task(
+                ident,
+                problem=args.problem,
+                handle=handle,
+                auth_pass=auth_pass,
+                replace_lease_id=args.replace,
+                auto_replace=not args.no_replace,
+            )
+            print(json.dumps(res, ensure_ascii=False))
+            return
+        if args.action == "renew-report":
+            if args.problem is not None and not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", args.problem):
+                parser.error("Provide a valid problem slug.")
+            handle = authenticated_login()
+            auth_problem = resolved_problem or "goldbach"
+            auth_pass = ensure_contributor_pass(auth_problem, handle)
+            res = renew_task_report(
+                args.lease_id,
+                problem=resolved_problem,
+                gap=ident,
+                handle=handle,
+                auth_pass=auth_pass,
+                auto_recover=not args.no_recover,
+                auto_replace=args.replace,
+            )
+            print(json.dumps(res, ensure_ascii=False))
+            return
+        if args.action == "heartbeat":
+            handle = authenticated_login()
+            worker_argv = args.worker[1:] if args.worker[:1] == ["--"] else args.worker
+            rc = run_heartbeat_loop(
+                ident,
+                problem=args.problem,
+                handle=handle,
+                auth_pass_fn=lambda: ensure_contributor_pass(args.problem, handle),
+                interval=args.interval,
+                worker_argv=worker_argv or None,
+                auto_replace=not args.no_replace,
+            )
+            if rc:
+                raise SystemExit(rc)
             return
         if getattr(args, "pr", None) is not None:
             parser.error("Submit the proof privately when using --gap.")

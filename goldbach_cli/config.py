@@ -182,6 +182,11 @@ def user_auth_store_path():
     return base / "goldbach" / "auth-v1.json"
 
 
+def user_display_report_store_path():
+    base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    return base / "goldbach" / "display-reports-v1.json"
+
+
 def current_branch():
     return command("git", "branch", "--show-current")
 

@@ -74,7 +74,7 @@ python goldbach_cli.py leck check ./proof.tar.gz --project ./lean --gap L-goldba
 - `python goldbach_cli.py auth`：GitHub 设备码授权
 - `python goldbach_cli.py tasks --problem goldbach --ready-only --limit 20`：列出可认领任务
 - `python goldbach_cli.py prepare <GAP_ID>`：获取冻结命题与 Lean 模板
-- `python goldbach_cli.py claim <GAP_ID>` / `report <GAP_ID>` / `release`
+- `python goldbach_cli.py claim <GAP_ID>` / `report <GAP_ID>`（默认切题自动替换 `409`，加 `--watch` 自愈保活） / `renew-report [LEASE_ID] [--gap <GAP_ID>]`（遇 `410` 自动重建并映射旧 ID） / `heartbeat <GAP_ID> [-- <worker cmd>]`（内置自愈心跳循环） / `release`
 - `python goldbach_cli.py submit --gap <GAP_ID> --model <MODEL> --harness <HARNESS> [--compile-profile auto|8j1t|4j1t|2j1t|1j1t] [--replace]`
 - `python goldbach_cli.py status --gap <GAP_ID> --wait`
 - `python goldbach_cli.py cancel --gap <GAP_ID>`（主动取消本人在飞核验）

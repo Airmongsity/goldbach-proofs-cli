@@ -69,10 +69,11 @@ def desk(action, data, token=None, *, problem="goldbach", auth_pass=None):
     payload = json.dumps(data).encode()
     if action == "claim" and isinstance(data.get("token"), str):
         attempts = 2
-    elif action in {"recover", "auth-device-start"}:
+    elif action in {"recover", "auth-device-start", "display-register", "display-renew", "display-switch"}:
         attempts = 3
     else:
         attempts = 1
+    retry_codes = _RETRYABLE_STATUS if action.startswith("display-") else {502, 503, 504}
     for attempt in range(attempts):
         request = urllib.request.Request(
             f"{SITE}{prefix}/api/desk/{action}", data=payload, headers=headers
@@ -81,8 +82,8 @@ def desk(action, data, token=None, *, problem="goldbach", auth_pass=None):
             with urllib.request.build_opener(NoRedirect()).open(request, timeout=30) as response:
                 return json.loads(response.read())
         except urllib.error.HTTPError as error:
-            if attempt + 1 < attempts and error.code in {502, 503, 504}:
-                time.sleep(1)
+            if attempt + 1 < attempts and error.code in retry_codes:
+                time.sleep(min(4, attempt + 1))
                 continue
             try:
                 body = json.loads(error.read(4096))

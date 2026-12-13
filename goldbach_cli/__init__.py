@@ -1,6 +1,6 @@
 """Goldbach CLI package (zero external dependencies)."""
 
-__version__ = "2.8.1"
+__version__ = "2.9.0"
 
 from . import (
     archive_submit,
@@ -8,6 +8,7 @@ from . import (
     config,
     desks,
     entrypoint,
+    heartbeat,
     http_auth,
     lean_guard,
     leck_preflight,
@@ -26,6 +27,7 @@ __all__ = [
     "config",
     "desks",
     "entrypoint",
+    "heartbeat",
     "http_auth",
     "lean_guard",
     "leck_preflight",
