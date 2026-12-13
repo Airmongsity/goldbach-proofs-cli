@@ -114,7 +114,10 @@ class Client:
             clean_params = {k: v for k, v in params.items() if v is not None and v != ""}
             if clean_params:
                 path = f"{path}?{urlencode(clean_params)}"
-        headers: dict[str, str] = {"User-Agent": "goldbach-proofs-cli-v3/2.4"}
+        headers: dict[str, str] = {
+            "User-Agent": "goldbach-proofs-cli-v3/2.9",
+            "Accept-Encoding": "gzip",
+        }
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         body: bytes | None = raw_body
@@ -124,6 +127,7 @@ class Client:
         elif content_type:
             headers["Content-Type"] = content_type
 
+        cenc = ""
         if self.unix_socket:
             conn = UnixHTTPConnection(self.unix_socket, timeout=timeout)
             try:
@@ -132,6 +136,7 @@ class Client:
                 status = resp.status
                 raw = resp.read()
                 ctype = resp.getheader("Content-Type") or ""
+                cenc = resp.getheader("Content-Encoding") or ""
             finally:
                 conn.close()
         else:
@@ -145,12 +150,20 @@ class Client:
                     status = resp.status
                     raw = resp.read()
                     ctype = resp.headers.get("Content-Type") or ""
+                    cenc = resp.headers.get("Content-Encoding") or ""
             except HTTPError as err:
                 status = err.code
                 raw = err.read()
                 ctype = err.headers.get("Content-Type") or ""
+                cenc = err.headers.get("Content-Encoding") or ""
             except URLError as err:
                 raise SystemExit(f"Connection failed ({url}): {err.reason}")
+
+        if raw and cenc.strip().lower() == "gzip":
+            try:
+                raw = gzip.decompress(raw)
+            except OSError:
+                pass
 
         parsed: Any = None
         if "json" in ctype or raw.startswith((b"{", b"[")):

@@ -66,9 +66,23 @@ def _format_ban_hint(body):
     return "; ".join(parts)
 
 
+def _read_decoded(response, limit=None):
+    raw = response.read() if limit is None else response.read(limit)
+    if raw and (getattr(response, "headers", None) or {}).get("Content-Encoding", "").strip().lower() == "gzip":
+        try:
+            raw = gzip.decompress(raw)
+        except OSError:
+            pass
+    return raw
+
+
 def desk(action, data, token=None, *, problem="goldbach", auth_pass=None):
     prefix = "" if problem == "goldbach" else "/problems/" + problem
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Accept-Encoding": "gzip",
+    }
     staging_auth = staging_auth_header()
     if staging_auth:
         headers["X-Goldbach-Staging-Auth"] = staging_auth
@@ -92,13 +106,13 @@ def desk(action, data, token=None, *, problem="goldbach", auth_pass=None):
         )
         try:
             with urllib.request.build_opener(NoRedirect()).open(request, timeout=30) as response:
-                return json.loads(response.read())
+                return json.loads(_read_decoded(response))
         except urllib.error.HTTPError as error:
             if attempt + 1 < attempts and error.code in retry_codes:
                 time.sleep(min(4, attempt + 1))
                 continue
             try:
-                body = json.loads(error.read(8192))
+                body = json.loads(_read_decoded(error, 8192))
                 message = body.get("error", "request refused") if isinstance(body, dict) else "request refused"
             except (ValueError, AttributeError):
                 body = {}
@@ -131,7 +145,11 @@ def desk(action, data, token=None, *, problem="goldbach", auth_pass=None):
 
 
 def post_control_plane_hard_flag(task_id, payload, *, auth_pass=None, bearer_token=None):
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Accept-Encoding": "gzip",
+    }
     staging_auth = staging_auth_header()
     if staging_auth:
         headers["X-Goldbach-Staging-Auth"] = staging_auth
@@ -147,10 +165,10 @@ def post_control_plane_hard_flag(task_id, payload, *, auth_pass=None, bearer_tok
     )
     try:
         with urllib.request.build_opener(NoRedirect()).open(req, timeout=30) as response:
-            return json.loads(response.read())
+            return json.loads(_read_decoded(response))
     except urllib.error.HTTPError as error:
         try:
-            body = json.loads(error.read(8192))
+            body = json.loads(_read_decoded(error, 8192))
             code = body.get("error", "request refused") if isinstance(body, dict) else "request refused"
             msg = body.get("message", "") if isinstance(body, dict) else ""
         except (ValueError, AttributeError):

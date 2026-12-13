@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import io
 import json
 import sys
@@ -12,7 +13,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from goldbach_cli import entrypoint, heartbeat, http_auth
+from goldbach_cli import entrypoint, heartbeat, http_auth, v3_control
 from goldbach_cli.http_auth import DeskRefusal
 
 
@@ -245,6 +246,45 @@ class HeartbeatSelfHealTests(unittest.TestCase):
             auto_replace=False,
         )
         self.assertEqual(json.loads(buf.getvalue())["lease_id"], 55)
+
+    def test_desk_and_v3_client_send_gzip_and_decompress_responses(self) -> None:
+        seen_headers: list[dict] = []
+
+        class _GzipResp:
+            status = 200
+            headers = {"Content-Type": "application/json; charset=utf-8", "Content-Encoding": "gzip"}
+
+            def __init__(self, payload: bytes):
+                self._payload = gzip.compress(payload)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, n=None):
+                return self._payload if n is None else self._payload[:n]
+
+        class _DeskOpener:
+            def open(self, req, timeout=30):
+                seen_headers.append(dict(req.header_items()))
+                return _GzipResp(b'{"lease_id": 99, "gap": "L-goldbach-001"}')
+
+        with patch.object(http_auth.urllib.request, "build_opener", return_value=_DeskOpener()):
+            res = http_auth.desk("display-renew", {"lease_id": 99}, problem="goldbach", auth_pass="pass")
+        self.assertEqual(res["lease_id"], 99)
+        self.assertEqual(seen_headers[-1].get("Accept-encoding"), "gzip")
+
+        def fake_urlopen(req, timeout=60):
+            seen_headers.append(dict(req.header_items()))
+            return _GzipResp(b'{"total": 2, "tasks": [{"id": "L-goldbach-001"}]}')
+
+        client = v3_control.Client("https://www.goldbach.tech")
+        with patch.object(v3_control, "urlopen", side_effect=fake_urlopen):
+            v3_res = client.request("GET", "/api/v1/tasks", params={"limit": 20})
+        self.assertEqual(v3_res["total"], 2)
+        self.assertEqual(seen_headers[-1].get("Accept-encoding"), "gzip")
 
 
 if __name__ == "__main__":
