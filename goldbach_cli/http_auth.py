@@ -219,6 +219,40 @@ def load_cached_contributor_pass(handle):
     return None
 
 
+def load_latest_cached_contributor_pass(handle=""):
+    env_pass = os.environ.get("GOLDBACH_AUTH_PASS", "").strip()
+    if env_pass:
+        return env_pass
+    if handle:
+        cached = load_cached_contributor_pass(handle)
+        if cached:
+            return cached
+    try:
+        store = user_auth_store_path()
+        if not store.is_file():
+            return ""
+        entries = json.loads(store.read_text(encoding="utf-8"))
+        if not isinstance(entries, dict):
+            return ""
+        now = int(time.time())
+        best_pass = ""
+        best_updated = -1
+        for item in entries.values():
+            if not isinstance(item, dict):
+                continue
+            token = item.get("contributor_pass")
+            expires_at = item.get("expires_at")
+            updated_at = item.get("updated_at", 0)
+            if (isinstance(token, str) and token
+                    and isinstance(expires_at, int) and expires_at > now + 60
+                    and isinstance(updated_at, int) and updated_at >= best_updated):
+                best_pass = token
+                best_updated = updated_at
+        return best_pass
+    except (OSError, ValueError):
+        return ""
+
+
 def save_cached_contributor_pass(handle, contributor_pass, github_uid, expires_at):
     store = user_auth_store_path()
     store.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

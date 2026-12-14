@@ -94,10 +94,11 @@ class ApiError(RuntimeError):
 
 
 class Client:
-    def __init__(self, base_url: str, token: str = "", unix_socket: str = ""):
+    def __init__(self, base_url: str, token: str = "", unix_socket: str = "", contributor_pass: str = ""):
         self.base_url = base_url.rstrip("/")
         self.token = token.strip()
         self.unix_socket = unix_socket.strip()
+        self.contributor_pass = contributor_pass.strip()
 
     def request(
         self,
@@ -108,6 +109,7 @@ class Client:
         json_body: Any = None,
         raw_body: bytes | None = None,
         content_type: str | None = None,
+        extra_headers: dict[str, str] | None = None,
         timeout: float = 60.0,
     ) -> Any:
         if params:
@@ -120,6 +122,12 @@ class Client:
         }
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
+        elif self.contributor_pass:
+            headers["X-Goldbach-Auth"] = self.contributor_pass
+        if extra_headers:
+            for hk, hv in extra_headers.items():
+                if hv is not None and hv != "":
+                    headers[hk] = str(hv)
         body: bytes | None = raw_body
         if json_body is not None:
             body = json.dumps(json_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
