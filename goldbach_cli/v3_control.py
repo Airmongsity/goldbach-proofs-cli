@@ -136,36 +136,52 @@ class Client:
             headers["Content-Type"] = content_type
 
         cenc = ""
-        if self.unix_socket:
-            conn = UnixHTTPConnection(self.unix_socket, timeout=timeout)
-            try:
-                conn.request(method, path, body=body, headers=headers)
-                resp = conn.getresponse()
-                status = resp.status
-                raw = resp.read()
-                ctype = resp.getheader("Content-Type") or ""
-                cenc = resp.getheader("Content-Encoding") or ""
-            finally:
-                conn.close()
-        else:
-            url = self.base_url + path
-            req = Request(url, data=body, headers=headers, method=method)
-            host = urlparse(url).hostname or ""
-            opener = build_opener(ProxyHandler({})) if host in ("127.0.0.1", "localhost", "::1") else None
-            try:
-                ctx = opener.open(req, timeout=timeout) if opener else urlopen(req, timeout=timeout)
-                with ctx as resp:
+        retry_attempts = 3 if method.upper() == "GET" and not self.unix_socket else 1
+        for attempt in range(retry_attempts):
+            retry_after_hdr = None
+            if self.unix_socket:
+                conn = UnixHTTPConnection(self.unix_socket, timeout=timeout)
+                try:
+                    conn.request(method, path, body=body, headers=headers)
+                    resp = conn.getresponse()
                     status = resp.status
                     raw = resp.read()
-                    ctype = resp.headers.get("Content-Type") or ""
-                    cenc = resp.headers.get("Content-Encoding") or ""
-            except HTTPError as err:
-                status = err.code
-                raw = err.read()
-                ctype = err.headers.get("Content-Type") or ""
-                cenc = err.headers.get("Content-Encoding") or ""
-            except URLError as err:
-                raise SystemExit(f"Connection failed ({url}): {err.reason}")
+                    ctype = resp.getheader("Content-Type") or ""
+                    cenc = resp.getheader("Content-Encoding") or ""
+                finally:
+                    conn.close()
+            else:
+                url = self.base_url + path
+                req = Request(url, data=body, headers=headers, method=method)
+                host = urlparse(url).hostname or ""
+                opener = build_opener(ProxyHandler({})) if host in ("127.0.0.1", "localhost", "::1") else None
+                try:
+                    ctx = opener.open(req, timeout=timeout) if opener else urlopen(req, timeout=timeout)
+                    with ctx as resp:
+                        status = resp.status
+                        raw = resp.read()
+                        ctype = resp.headers.get("Content-Type") or ""
+                        cenc = resp.headers.get("Content-Encoding") or ""
+                except HTTPError as err:
+                    status = err.code
+                    retry_after_hdr = err.headers.get("Retry-After") if err.headers else None
+                    raw = err.read()
+                    ctype = err.headers.get("Content-Type") or ""
+                    cenc = err.headers.get("Content-Encoding") or ""
+                except URLError as err:
+                    raise SystemExit(f"Connection failed ({url}): {err.reason}")
+            if attempt + 1 < retry_attempts and status in (429, 502, 503, 504):
+                delay = float(min(4, attempt + 1))
+                if status == 429 and retry_after_hdr:
+                    try:
+                        parsed_ra = float(str(retry_after_hdr).strip())
+                        if parsed_ra > 0:
+                            delay = min(60.0, max(1.0, parsed_ra))
+                    except ValueError:
+                        pass
+                time.sleep(delay)
+                continue
+            break
 
         if raw and cenc.strip().lower() == "gzip":
             try:
