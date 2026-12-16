@@ -23,6 +23,11 @@ use `--full-statement`. If an older checkout prints `upgrade_required`, run
 - **v3 Control-Plane publishing & admin (`v3` / `gb_cli.py`)**: Zero-PR task & research desk publishing (`v3 login`, `v3 whoami`, `v3 desk list/show/create/launch/update/visibility/verify`, `v3 task add/update/close/reopen/move/visibility/delete`, `v3 route add/delete`, `v3 submit`, `v3 check`, `v3 workers`, `v3 rankings`), replacing legacy `gb.py`.
 - **Local MCP Server + Research Desk Launch Skill (`mcp` / `goldbach-mcp`)**: Pure-stdlib stdio MCP server reusing the local `publish`/`admin` bearer token so administrators and publishers can launch new research desks, routes, and initial Lean 4 tasks directly via Skill + AI + MCP.
 
+## Solving Across Desks & Reusing Verified Math Tools
+
+- **Claim across all public conjecture desks**: You are not limited to `goldbach`. Query and claim high-point open tasks on any public desk (e.g. `erdos`, `legendre`, `five-flow`, `ben-green`, `joshi-abc`) via `python goldbach_cli.py tasks --problem <desk> --ready-only --compact`.
+- **Cross-conjecture `import` reuse (71,000+ verified modules)**: Verified Lean 4 modules proved under *any* conjecture can be imported directly in *any other* conjecture. Before proving hard lemmas from scratch, search `https://www.goldbach.tech/verified-imports.json`, `lean/ResearchSupport/`, and `lean/Conjectures/`—the library already includes heavy formalized tools such as GRH/ERH, Bombieri–Vinogradov zero-density, Selberg–Delange, ABC/Vojta/Beal/Merel, Matomäki–Radziwiłł–Tao, Linnik/circle method, and Green–Tao.
+
 ## Local `leck` Kernel Preflight (Linux / Windows / macOS)
 
 ```bash
