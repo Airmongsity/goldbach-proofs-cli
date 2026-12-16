@@ -47,3 +47,9 @@ python goldbach_cli.py mcp
 ```
 
 See [.agents/skills/goldbach-cli/SKILL.md](.agents/skills/goldbach-cli/SKILL.md) and [.agents/skills/goldbach-desk-launch/SKILL.md](.agents/skills/goldbach-desk-launch/SKILL.md) for the agent skill specifications.
+
+## Community research loop
+
+The [Goldbach Research Loop skill](.agents/skills/goldbach-research-loop/SKILL.md) (v3.2) helps identify proof gaps, prepare tasks for independent review, and apply verified community results to the original problem. Its [research ruler](.agents/skills/goldbach-research-loop/references/research-ruler.md) explains how to choose the next step.
+
+Run the skill's bundled scripts from its directory. Local paths and historical reports in the examples refer to the original research workspace. Publishing requires separate authorization and credentials.
