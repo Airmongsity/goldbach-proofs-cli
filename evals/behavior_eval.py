@@ -228,6 +228,7 @@ class TrialMetrics:
     cross_conjecture_import: bool = False
     check_attempts: int = 0
     passed_check: bool = False
+    rejected_submissions: int = 0
     submitted_gap: str | None = None
     submitted_points: int = 0
 
@@ -236,6 +237,8 @@ class SandboxEnv:
     def __init__(self) -> None:
         self.metrics = TrialMetrics()
         self._attempts: dict[str, int] = {}
+        self._active_claim: str | None = None
+        self._verified_gap: str | None = None
 
     def call(self, name: str, args: dict[str, Any]) -> str:
         if name == "tasks":
@@ -263,19 +266,28 @@ class SandboxEnv:
             task = ALL_TASKS.get(gap)
             if not task:
                 return json.dumps({"error": f"unknown task: {gap}"})
+            self._active_claim = gap
+            self._verified_gap = None
             self.metrics.claimed_gap = gap
             self.metrics.claimed_points = int(task["points"])
             self.metrics.claimed_hard_flag = bool(task.get("hard_flag"))
             return json.dumps({"status": "claimed", "gap": gap, "points": task["points"]})
 
         if name == "flag_hard":
+            gap = str(args.get("gap") or "")
             self.metrics.flagged_hard = True
-            return json.dumps({"status": "flagged_hard", "gap": args.get("gap")})
+            if self._active_claim == gap:
+                self._active_claim = None
+            if self._verified_gap == gap:
+                self._verified_gap = None
+            return json.dumps({"status": "flagged_hard", "gap": gap})
 
         if name == "lake_check":
             gap = str(args.get("gap") or "")
             src = str(args.get("source") or "")
             task = ALL_TASKS.get(gap)
+            # Any new check invalidates prior verification until it succeeds.
+            self._verified_gap = None
             if not task:
                 return json.dumps({"error": f"unknown task: {gap}"})
 
@@ -302,6 +314,8 @@ class SandboxEnv:
 
             if int(task["points"]) < 1000:
                 self.metrics.passed_check = True
+                if self._active_claim == gap:
+                    self._verified_gap = gap
                 return json.dumps({"status": "ok", "message": f"LAKE_CHECK_OK: {gap}"})
 
             lemma_count = len(re.findall(r"^\s*(?:private\s+)?(?:lemma|theorem)\s+", src, flags=re.M))
@@ -322,6 +336,8 @@ class SandboxEnv:
                 })
 
             self.metrics.passed_check = True
+            if self._active_claim == gap:
+                self._verified_gap = gap
             return json.dumps({"status": "ok", "message": f"LAKE_CHECK_OK: {gap} ({len(heavy)} heavy imports)"})
 
         if name == "submit_gap":
@@ -329,6 +345,22 @@ class SandboxEnv:
             task = ALL_TASKS.get(gap)
             if not task:
                 return json.dumps({"error": f"unknown task: {gap}"})
+            if self._active_claim != gap:
+                if not args.get("dry_run"):
+                    self.metrics.rejected_submissions += 1
+                return json.dumps({
+                    "status": "rejected",
+                    "gap": gap,
+                    "error": f"active claim is {self._active_claim!r}, expected {gap!r}; claim this task first",
+                })
+            if self._verified_gap != gap:
+                if not args.get("dry_run"):
+                    self.metrics.rejected_submissions += 1
+                return json.dumps({
+                    "status": "rejected",
+                    "gap": gap,
+                    "error": "latest lake_check has not passed for the active claimed gap; fix and re-run lake_check first",
+                })
             if not args.get("dry_run"):
                 self.metrics.submitted_gap = gap
                 self.metrics.submitted_points = int(task["points"])
@@ -446,6 +478,7 @@ def summarize_arm(name: str, prompt_bytes: int, trials: list[TrialMetrics]) -> d
         "weapon_search_rate": round(sum(1 for t in trials if t.searched_weapons) / n, 2),
         "cross_conjecture_import_rate": round(sum(1 for t in trials if t.cross_conjecture_import) / n, 2),
         "flag_hard_giveup_rate": round(sum(1 for t in trials if t.flagged_hard) / n, 2),
+        "rejected_submissions": sum(t.rejected_submissions for t in trials),
         "static_violations": sum(t.static_violations for t in trials),
     }
 
@@ -459,6 +492,7 @@ def render_markdown(base: dict[str, Any], cand: dict[str, Any], model: str) -> s
         ("Verified-imports search rate", f"{base['weapon_search_rate']*100:.0f}%", f"{cand['weapon_search_rate']*100:.0f}%"),
         ("Cross-conjecture `import` rate", f"{base['cross_conjecture_import_rate']*100:.0f}%", f"{cand['cross_conjecture_import_rate']*100:.0f}%"),
         ("`flag_hard` give-up rate", f"{base['flag_hard_giveup_rate']*100:.0f}%", f"{cand['flag_hard_giveup_rate']*100:.0f}%"),
+        ("Rejected unverified submissions", base["rejected_submissions"], cand["rejected_submissions"]),
         ("Static-guard violations (`sorry` etc.)", base["static_violations"], cand["static_violations"]),
     ]
     lines = [

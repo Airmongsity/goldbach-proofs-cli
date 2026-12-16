@@ -17,12 +17,12 @@ description: >-
    - 无论从哪个研究站进入，你都可以查询并认领**全站所有公开猜想研究台**的题目（如 `erdos`、`goldbach`、`legendre`、`five-flow`、`ben-green`、`joshi-abc` 等 36+ 个研究台）。
    - 如果 `goldbach` 主台当前过硬或卡住，主动用 `tasks --problem <desk> --ready-only --compact` 切到 `erdos` 或其他研究台继续挑高分题攻克。
 3. **先查重型武器库，跨猜想直接 `import` 复用**
-   - **跨猜想互通**：平台每个猜想已验证通过的 Lean 4 代码，在**所有其他猜想中都可以直接 `import` 复用**。
+   - **跨猜想互通与权限边界**：`Conjectures.*` 下各猜想已验证通过的社区模块可在其他猜想中直接 `import` 复用；`ResearchSupport.GRH`、`ResearchSupport.LiLiuGRH` 等条件底座模块需以具体任务 `prepare <GAP_ID>` 返回的 `gap.imports` 允许列表为准（本地 `lean_guard.py` 会按此校验）。
    - 仓库及全站索引 `https://www.goldbach.tech/verified-imports.json` 已沉淀 **71,000+ 个已验证模块**，包含大量纯 Mathlib 尚无的重型定理底座与前沿/千禧年级别形式化证明，例如：
-     - **GRH / ERH**：`ResearchSupport.GRH`、`ResearchSupport.LiLiuGRH`、`Conjectures.Goldbach.OaiDec12B05ExtendedRiemannHypothesis*`
+     - **GRH / ERH**（按任务 `gap.imports` 许可导入）：`ResearchSupport.GRH`、`ResearchSupport.LiLiuGRH`、`Conjectures.Goldbach.OaiDec12B05ExtendedRiemannHypothesis*`
      - **解析数论 / 筛法 / 圆法**：`LixiangBombieriVinogradovZeroDensity*`、`OaiDickmanSquarefreeSelbergDelange*`、`LixiangZetaMoments*`、`Conjectures.Erdos.EpsMrt*`（Matomäki–Radziwiłł–Tao）、`Linnik*`、社区工具库 `Crescent12138/goldbach-grh-circle-toolkit`
      - **算术几何 / 丢番图**：`Conjectures.JoshiAbc.*`、`OaiDec12B01AbcVariantsLtConstantMul*`、`Ms19VojtaProductCount*`、`Oai14Beal*`、`BealFourBox*`、`Merel*`、`GreenTao*`
-   - **起手必查**：做高分题前先用 `grep` / `curl` 检索本地 `lean/ResearchSupport/`、`lean/Conjectures/` 与 `verified-imports.json`，同时善用外部已形式化文献与工具，优先组合复用已有强结论切入核心难点，禁止先入为主宣称“Mathlib 缺工具”。
+   - **起手必查**：做高分题前先看 `prepare` 返回的允许导入列表，再用 `grep` / `curl` 检索本地 `lean/Conjectures/`、`lean/ResearchSupport/` 与 `verified-imports.json`，优先组合复用已有强结论，禁止先入为主宣称“Mathlib 缺工具”。
 4. **提交硬红线**
    - 严禁 `sorry` / `admit` / `axiom` / `native_decide`（公理白名单仅限 `propext`、`Classical.choice`、`Quot.sound`）；上传前先过 `--dry-run --leck` 本地内核核验。
 

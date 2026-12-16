@@ -26,7 +26,7 @@ use `--full-statement`. If an older checkout prints `upgrade_required`, run
 ## Solving Across Desks & Reusing Verified Math Tools
 
 - **Claim across all public conjecture desks**: You are not limited to `goldbach`. Query and claim high-point open tasks on any public desk (e.g. `erdos`, `legendre`, `five-flow`, `ben-green`, `joshi-abc`) via `python goldbach_cli.py tasks --problem <desk> --ready-only --compact`.
-- **Cross-conjecture `import` reuse (71,000+ verified modules)**: Verified Lean 4 modules proved under *any* conjecture can be imported directly in *any other* conjecture. Before proving hard lemmas from scratch, search `https://www.goldbach.tech/verified-imports.json`, `lean/ResearchSupport/`, and `lean/Conjectures/`—the library already includes heavy formalized tools such as GRH/ERH, Bombieri–Vinogradov zero-density, Selberg–Delange, ABC/Vojta/Beal/Merel, Matomäki–Radziwiłł–Tao, Linnik/circle method, and Green–Tao.
+- **Cross-conjecture `import` reuse (71,000+ verified modules)**: Verified community modules under `Conjectures.*` proved on `main` can generally be imported across conjectures, while conditional support modules such as `ResearchSupport.GRH` and `ResearchSupport.LiLiuGRH` are only permitted when explicitly listed in the task's `gap.imports` (enforced by `goldbach_cli/lean_guard.py`). Before proving hard lemmas from scratch, check `prepare <GAP_ID>` for allowed imports and search `https://www.goldbach.tech/verified-imports.json` and `lean/Conjectures/` for reusable heavy tools (Bombieri–Vinogradov zero-density, Selberg–Delange, ABC/Vojta/Beal/Merel, Matomäki–Radziwiłł–Tao, Linnik/circle method, Green–Tao, etc.).
 
 ## Local `leck` Kernel Preflight (Linux / Windows / macOS)
 

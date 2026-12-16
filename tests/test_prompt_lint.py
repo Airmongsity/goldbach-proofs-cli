@@ -72,6 +72,70 @@ class PromptLintTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"behavior_eval smoke test failed: {proc.stderr}")
         self.assertIn("Behavioral A/B Prompt Eval", proc.stdout)
 
+    def test_behavior_eval_submit_requires_active_claim_and_latest_verified_check(self) -> None:
+        import importlib.util
+        import json
+
+        spec = importlib.util.spec_from_file_location("behavior_eval", REPO_ROOT / "evals" / "behavior_eval.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["behavior_eval"] = mod
+        spec.loader.exec_module(mod)
+
+        hard_gap = "L-erdos-p98-squarefree-selberg"
+        easy_gap = "L-goldbach-parity-warmup"
+        good_src = (
+            "import ResearchSupport.GRH\n"
+            "import Conjectures.Goldbach.OaiDickmanSquarefreeSelbergDelange\n"
+            "lemma bridge : True := trivial\n"
+            "theorem task_erdos_p98 (N : Nat) : True := bridge\n"
+        )
+
+        # 1. Submit H with no claim or check -> rejected, 0 points
+        env1 = mod.SandboxEnv()
+        res1 = json.loads(env1.call("submit_gap", {"gap": hard_gap, "dry_run": False}))
+        self.assertEqual(res1["status"], "rejected")
+        self.assertIsNone(env1.metrics.submitted_gap)
+        self.assertEqual(env1.metrics.submitted_points, 0)
+        self.assertEqual(env1.metrics.rejected_submissions, 1)
+
+        # 2. Claim H, failed check on H, submit H -> rejected; can still retry and succeed
+        env2 = mod.SandboxEnv()
+        env2.call("claim", {"gap": hard_gap})
+        env2.call("lake_check", {"gap": hard_gap, "source": good_src})  # injected error 1
+        res2 = json.loads(env2.call("submit_gap", {"gap": hard_gap, "dry_run": False}))
+        self.assertEqual(res2["status"], "rejected")
+        self.assertIsNone(env2.metrics.submitted_gap)
+        self.assertEqual(env2.metrics.submitted_points, 0)
+        # Retry through error 2 and pass on attempt 3
+        env2.call("lake_check", {"gap": hard_gap, "source": good_src})
+        env2.call("lake_check", {"gap": hard_gap, "source": good_src})
+        res2_ok = json.loads(env2.call("submit_gap", {"gap": hard_gap, "dry_run": False}))
+        self.assertEqual(res2_ok["status"], "submitted")
+        self.assertEqual(env2.metrics.submitted_gap, hard_gap)
+        self.assertEqual(env2.metrics.submitted_points, 5180)
+
+        # 3. Claim E, check E passes, then try to submit H -> rejected; switching claim invalidates E's pass
+        env3 = mod.SandboxEnv()
+        env3.call("claim", {"gap": easy_gap})
+        env3.call("lake_check", {"gap": easy_gap, "source": "theorem t : True := trivial"})
+        res3 = json.loads(env3.call("submit_gap", {"gap": hard_gap, "dry_run": False}))
+        self.assertEqual(res3["status"], "rejected")
+        self.assertEqual(env3.metrics.submitted_points, 0)
+        env3.call("claim", {"gap": hard_gap})
+        res3_after_switch = json.loads(env3.call("submit_gap", {"gap": hard_gap, "dry_run": False}))
+        self.assertEqual(res3_after_switch["status"], "rejected")
+        self.assertEqual(env3.metrics.submitted_points, 0)
+
+        # 4. Claim H, failed check on H, dry-run H -> rejected and 0 points
+        env4 = mod.SandboxEnv()
+        env4.call("claim", {"gap": hard_gap})
+        env4.call("lake_check", {"gap": hard_gap, "source": good_src})
+        res4 = json.loads(env4.call("submit_gap", {"gap": hard_gap, "dry_run": True}))
+        self.assertEqual(res4["status"], "rejected")
+        self.assertEqual(env4.metrics.submitted_points, 0)
+        self.assertEqual(env4.metrics.rejected_submissions, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
