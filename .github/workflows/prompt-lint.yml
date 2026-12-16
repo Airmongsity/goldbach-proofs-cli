@@ -5,6 +5,7 @@ on:
     paths:
       - ".agents/skills/**"
       - "README.md"
+      - "evals/**"
       - "tests/test_prompt_lint.py"
       - ".github/workflows/prompt-lint.yml"
   push:
@@ -13,6 +14,7 @@ on:
     paths:
       - ".agents/skills/**"
       - "README.md"
+      - "evals/**"
       - "tests/test_prompt_lint.py"
       - ".github/workflows/prompt-lint.yml"
 

@@ -1,4 +1,6 @@
 import re
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -57,6 +59,18 @@ class PromptLintTests(unittest.TestCase):
                     resolved.exists(),
                     f"Broken relative link {raw_target!r} in {skill_md.relative_to(REPO_ROOT)}",
                 )
+
+
+    def test_behavior_eval_smoke_test(self) -> None:
+        script = REPO_ROOT / "evals" / "behavior_eval.py"
+        proc = subprocess.run(
+            [sys.executable, str(script), "--smoke-test"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"behavior_eval smoke test failed: {proc.stderr}")
+        self.assertIn("Behavioral A/B Prompt Eval", proc.stdout)
 
 
 if __name__ == "__main__":
