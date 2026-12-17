@@ -8,6 +8,26 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SKILLS_ROOT = REPO_ROOT / ".agents" / "skills"
 LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+HEADING_RE = re.compile(r"^\s*#{1,6}\s+(.+?)\s*$", re.M)
+
+
+def _github_heading_slug(heading: str) -> str:
+    slug = heading.strip().lower()
+    slug = re.sub(r"`([^`]*)`", r"\1", slug)
+    slug = re.sub(r"[^\w\u4e00-\u9fff\s-]", "", slug)
+    slug = re.sub(r"\s+", "-", slug)
+    return slug
+
+
+def _heading_slugs(md_path: Path) -> set[str]:
+    counts: dict[str, int] = {}
+    slugs: set[str] = set()
+    for match in HEADING_RE.finditer(md_path.read_text(encoding="utf-8")):
+        base = _github_heading_slug(match.group(1))
+        idx = counts.get(base, 0)
+        counts[base] = idx + 1
+        slugs.add(base if idx == 0 else f"{base}-{idx}")
+    return slugs
 
 
 class PromptLintTests(unittest.TestCase):
@@ -17,8 +37,8 @@ class PromptLintTests(unittest.TestCase):
         size_bytes = len(text.encode("utf-8"))
         self.assertLessEqual(
             size_bytes,
-            6500,
-            f"goldbach-cli/SKILL.md grew too large ({size_bytes} bytes > 6500)",
+            9500,
+            f"goldbach-cli/SKILL.md grew too large ({size_bytes} bytes > 9500)",
         )
         required_markers = [
             "verified-imports.json",
@@ -27,8 +47,13 @@ class PromptLintTests(unittest.TestCase):
             "points",
             "erdos",
             "goldbach",
+            "release",
+            "--kind refute",
+            "reviews",
+            "--help",
             "sorry",
             "native_decide",
+            "bv_decide",
         ]
         for marker in required_markers:
             self.assertIn(marker, text, f"Missing required directive {marker!r} in goldbach-cli/SKILL.md")
@@ -39,26 +64,39 @@ class PromptLintTests(unittest.TestCase):
         size_bytes = len(text.encode("utf-8"))
         self.assertLessEqual(
             size_bytes,
-            11000,
-            f"goldbach-research-loop/SKILL.md grew too large ({size_bytes} bytes > 11000)",
+            12000,
+            f"goldbach-research-loop/SKILL.md grew too large ({size_bytes} bytes > 12000)",
         )
         self.assertIn("verified-imports.json", text)
         self.assertNotIn("D:\\AIForMath\\backups", text)
 
-    def test_skill_markdown_relative_links_exist(self) -> None:
-        for skill_md in SKILLS_ROOT.glob("*/SKILL.md"):
-            text = skill_md.read_text(encoding="utf-8")
+    def test_skill_markdown_relative_links_and_anchors_exist(self) -> None:
+        slug_cache: dict[Path, set[str]] = {}
+        for md_file in sorted(SKILLS_ROOT.rglob("*.md")):
+            text = md_file.read_text(encoding="utf-8")
             for raw_target in LINK_RE.findall(text):
-                if raw_target.startswith(("http://", "https://", "#", "mailto:")):
+                if raw_target.startswith(("http://", "https://", "mailto:")):
                     continue
-                rel_path = raw_target.split("#", 1)[0]
-                if not rel_path:
+                rel_path, anchor = (raw_target.split("#", 1) + [""])[:2]
+                # Skip historical links pointing outside this repo to the original research workspace.
+                if rel_path.startswith("../../../../"):
                     continue
-                resolved = (skill_md.parent / rel_path).resolve()
+                resolved = md_file if not rel_path else (md_file.parent / rel_path).resolve()
                 self.assertTrue(
                     resolved.exists(),
-                    f"Broken relative link {raw_target!r} in {skill_md.relative_to(REPO_ROOT)}",
+                    f"Broken relative link {raw_target!r} in {md_file.relative_to(REPO_ROOT)}",
                 )
+                if anchor and resolved.suffix.lower() == ".md":
+                    if resolved not in slug_cache:
+                        slug_cache[resolved] = _heading_slugs(resolved)
+                    # Normalize consecutive hyphens so minor punctuation-to-hyphen variants match consistently.
+                    norm_anchor = re.sub(r"-+", "-", anchor.lower())
+                    norm_slugs = {re.sub(r"-+", "-", s) for s in slug_cache[resolved]}
+                    self.assertIn(
+                        norm_anchor,
+                        norm_slugs,
+                        f"Broken heading anchor {raw_target!r} in {md_file.relative_to(REPO_ROOT)}",
+                    )
 
 
     def test_behavior_eval_smoke_test(self) -> None:
