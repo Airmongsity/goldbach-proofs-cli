@@ -10,6 +10,92 @@ SKILLS_ROOT = REPO_ROOT / ".agents" / "skills"
 LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 HEADING_RE = re.compile(r"^\s*#{1,6}\s+(.+?)\s*$", re.M)
 
+# Known historical references to the original research workspace that predate this PR.
+# Any new broken relative link (even one starting with "../../../../") will still fail lint.
+LEGACY_WORKSPACE_LINK_EXEMPTIONS: set[tuple[str, str]] = {
+    (
+        ".agents/skills/goldbach-research-loop/references/community-reintegration.md",
+        "reports/community-full-workflow-20261214.zh.md",
+    ),
+    (
+        ".agents/skills/goldbach-research-loop/references/decomposition-deliverables.md",
+        "workflow/research-coverage.md",
+    ),
+    (
+        ".agents/skills/goldbach-research-loop/references/decomposition-deliverables.md",
+        "workflow/research-iteration.md",
+    ),
+    (
+        ".agents/skills/goldbach-research-loop/references/decomposition-deliverables.md",
+        "reports/community-full-workflow-20261214.zh.md",
+    ),
+    (
+        ".agents/skills/goldbach-research-loop/references/local-desk-notes.md",
+        "literature/all-scales-eps-elliott-20261211/work/item5/triple-120/exact-density-131/release-133/research/platform-140/production-route-excerpts.txt",
+    ),
+    (
+        ".agents/skills/goldbach-research-loop/references/local-desk-notes.md",
+        "literature/all-scales-eps-elliott-20261211/work/item5/lean-integration-125/community-129/publication-130/130-publication-receipt.json",
+    ),
+    (
+        ".agents/skills/goldbach-research-loop/references/local-desk-notes.md",
+        "literature/all-scales-eps-elliott-20261211/work/item5/lean-integration-125/community-129/publication-130/132-r55-publication-receipt.json",
+    ),
+    (
+        ".agents/skills/goldbach-research-loop/references/local-desk-notes.md",
+        "literature/all-scales-eps-elliott-20261211/work/item5/triple-120/exact-density-131/release-133/publication-138/138-publication-receipt.json",
+    ),
+    (
+        ".agents/skills/goldbach-research-loop/references/local-desk-notes.md",
+        "literature/all-scales-eps-elliott-20261211/work/108-goldbach-package/publish-approved-111.py",
+    ),
+    (
+        ".agents/skills/goldbach-research-loop/references/local-desk-notes.md",
+        "literature/all-scales-eps-elliott-20261211/work/108-goldbach-package/111-authorized-publish-receipt.json",
+    ),
+    (
+        ".agents/skills/goldbach-research-loop/references/local-desk-notes.md",
+        "literature/all-scales-eps-elliott-20261211/work/item5/community-121/publish-approved-122.py",
+    ),
+    (
+        ".agents/skills/goldbach-research-loop/references/local-desk-notes.md",
+        "literature/all-scales-eps-elliott-20261211/work/item5/community-121/122-publication-receipt.json",
+    ),
+    (
+        ".agents/skills/goldbach-research-loop/references/local-desk-notes.md",
+        "literature/all-scales-eps-elliott-20261211/work/item5/triple-120/exact-density-131/release-133/research/platform-140/140-publication-receipt.json",
+    ),
+}
+
+
+def _find_broken_links(
+    md_file: Path,
+    text: str,
+    slug_cache: dict[Path, set[str]],
+) -> list[str]:
+    errors: list[str] = []
+    source_rel = md_file.relative_to(REPO_ROOT).as_posix()
+    for raw_target in LINK_RE.findall(text):
+        if raw_target.startswith(("http://", "https://", "mailto:")):
+            continue
+        rel_path, anchor = (raw_target.split("#", 1) + [""])[:2]
+        resolved = md_file if not rel_path else (md_file.parent / rel_path).resolve()
+        if resolved.is_relative_to(REPO_ROOT):
+            target_rel = resolved.relative_to(REPO_ROOT).as_posix()
+            if (source_rel, target_rel) in LEGACY_WORKSPACE_LINK_EXEMPTIONS:
+                continue
+        if not resolved.exists():
+            errors.append(f"Broken relative link {raw_target!r} in {source_rel}")
+            continue
+        if anchor and resolved.suffix.lower() == ".md":
+            if resolved not in slug_cache:
+                slug_cache[resolved] = _heading_slugs(resolved)
+            norm_anchor = re.sub(r"-+", "-", anchor.lower())
+            norm_slugs = {re.sub(r"-+", "-", s) for s in slug_cache[resolved]}
+            if norm_anchor not in norm_slugs:
+                errors.append(f"Broken heading anchor {raw_target!r} in {source_rel}")
+    return errors
+
 
 def _github_heading_slug(heading: str) -> str:
     slug = heading.strip().lower()
@@ -72,31 +158,16 @@ class PromptLintTests(unittest.TestCase):
 
     def test_skill_markdown_relative_links_and_anchors_exist(self) -> None:
         slug_cache: dict[Path, set[str]] = {}
+        errors: list[str] = []
         for md_file in sorted(SKILLS_ROOT.rglob("*.md")):
-            text = md_file.read_text(encoding="utf-8")
-            for raw_target in LINK_RE.findall(text):
-                if raw_target.startswith(("http://", "https://", "mailto:")):
-                    continue
-                rel_path, anchor = (raw_target.split("#", 1) + [""])[:2]
-                # Skip historical links pointing outside this repo to the original research workspace.
-                if rel_path.startswith("../../../../"):
-                    continue
-                resolved = md_file if not rel_path else (md_file.parent / rel_path).resolve()
-                self.assertTrue(
-                    resolved.exists(),
-                    f"Broken relative link {raw_target!r} in {md_file.relative_to(REPO_ROOT)}",
-                )
-                if anchor and resolved.suffix.lower() == ".md":
-                    if resolved not in slug_cache:
-                        slug_cache[resolved] = _heading_slugs(resolved)
-                    # Normalize consecutive hyphens so minor punctuation-to-hyphen variants match consistently.
-                    norm_anchor = re.sub(r"-+", "-", anchor.lower())
-                    norm_slugs = {re.sub(r"-+", "-", s) for s in slug_cache[resolved]}
-                    self.assertIn(
-                        norm_anchor,
-                        norm_slugs,
-                        f"Broken heading anchor {raw_target!r} in {md_file.relative_to(REPO_ROOT)}",
-                    )
+            errors.extend(_find_broken_links(md_file, md_file.read_text(encoding="utf-8"), slug_cache))
+        self.assertEqual(errors, [], "\n".join(errors))
+
+    def test_relative_link_check_catches_non_exempt_root_traversal(self) -> None:
+        sample_md = SKILLS_ROOT / "goldbach-research-loop" / "references" / "local-desk-notes.md"
+        errors = _find_broken_links(sample_md, "[missing](../../../../docs/nonexistent.md)", {})
+        self.assertEqual(len(errors), 1)
+        self.assertIn("docs/nonexistent.md", errors[0])
 
 
     def test_behavior_eval_smoke_test(self) -> None:
