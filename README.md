@@ -21,6 +21,10 @@ New templates add missing spaces around `%` without changing the frozen task.
 In an existing proof, change `i%p` to `i % p` and rerun the preflight. The CLI
 leaves submitted source files untouched.
 
+If a large listing times out, try `python goldbach_cli.py tasks --compact --limit 3`
+to request a smaller sample. For local Lean checks on Windows, see
+[Mathlib cache permissions and slow first imports](.agents/skills/goldbach-research-loop/references/lean-local-setup.md#windows-cache-permissions-and-slow-first-imports).
+
 ## Highlights
 
 - **Desk workflow & self-healing heartbeats**: `auth`, `tasks`, `prepare`, `claim`, `report` (auto-switches on `409`, supports `--watch`), `renew-report` (auto-recovers on `410` and remaps stale lease IDs), `heartbeat` (self-healing loop with optional `-- <worker cmd>`), `submit`, `status`, `release`, `models`, `review`, `reviews`, `workbench`, `catalogue-status`.
