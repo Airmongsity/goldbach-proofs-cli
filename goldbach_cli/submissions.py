@@ -257,9 +257,10 @@ def submit_private(
     leck_bin=None,
 ):
     problem = state.get("problem", "goldbach")
-    status_command = "python goldbach_cli.py status"
+    status_args = ["status"]
     if state.get("direct"):
-        status_command += f" --gap {state['gap']['id']} --kind {state['kind']} --problem {problem}"
+        status_args.extend(["--gap", state["gap"]["id"], "--kind", state["kind"], "--problem", problem])
+    status_command = cli_command(*status_args)
     if current_branch() != state["branch"]:
         raise SystemExit(f"Switch to the task branch {state['branch']} before submitting.")
     if not dry_run:
