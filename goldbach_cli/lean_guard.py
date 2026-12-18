@@ -22,15 +22,16 @@ from .http_auth import NoRedirect, staging_auth_header
 
 
 _GUARD_BOUND_L = r"(?<![A-Za-z0-9_])"
-
-
 _GUARD_BOUND_R = r"(?![A-Za-z0-9_])"
 
+# Lean accepts both "native_decide" and "decide +native". Match whole words
+# so that identifiers such as Hpi18mEmptyAlternative remain usable.
+FORBIDDEN_DECIDE_RE = re.compile(r"\b(?:native_decide|native|bv_decide)\b")
 
 _GUARD_FORBIDDEN = re.compile("".join([
-    r'"|[«»]|simproc|builtin_|native|bv_decide|ofReduce|reduceNat|reduceBool',
+    r'"|[«»]|simproc|builtin_|ofReduce|reduceNat|reduceBool|', FORBIDDEN_DECIDE_RE.pattern,
     r"|" + _GUARD_BOUND_L + r"(?:Lean|System|IO|Elab|Meta|Lake|FS|Process|EIO)" + _GUARD_BOUND_R,
-    r"|_root_" + _GUARD_BOUND_R + r"|RealWorld|BaseIO|include_str|notation|[A-Za-z0-9_]%|polyrith|initialize|run_cmd|run_tac|run_elab|run_meta|by_elab",
+    r"|_root_" + _GUARD_BOUND_R + r"|RealWorld|BaseIO|include_str|notation|polyrith|initialize|run_cmd|run_tac|run_elab|run_meta|by_elab",
     r"|" + _GUARD_BOUND_L + r"elab|" + _GUARD_BOUND_L + r"macro|" + _GUARD_BOUND_L + r"syntax" + _GUARD_BOUND_R + r"|" + _GUARD_BOUND_L + r"attribute" + _GUARD_BOUND_R,
     r"|" + _GUARD_BOUND_L + r"axiom" + _GUARD_BOUND_R + r"|" + _GUARD_BOUND_R[:0] + _GUARD_BOUND_L + r"opaque" + _GUARD_BOUND_R + r"|unsafe|" + _GUARD_BOUND_L + r"partial" + _GUARD_BOUND_R + r"|sorry|" + _GUARD_BOUND_L + r"admit" + _GUARD_BOUND_R,
     r"|#[a-z_][a-z_]{2,}|implemented_by|extern",
@@ -39,6 +40,17 @@ _GUARD_FORBIDDEN = re.compile("".join([
 ]), re.MULTILINE)
 
 
+# Match the gaps checked by CI's TIGHT_PERCENT_RE without consuming either
+# operand. The same rule can insert both missing spaces in chains like i%p%q.
+_MISSING_MODULO_SPACE = re.compile(r"(?<=[A-Za-z0-9_])(?=%)|(?<=%)(?=[A-Za-z0-9_])")
+
+
+def space_modulo(text: str) -> str:
+    """Space template operands, including parenthesized ones. Never rewrite uploads."""
+    return _MISSING_MODULO_SPACE.sub(" ", text).replace(")%", ") %").replace("%(", "% (")
+
+
+_GUARD_SIMP_ATTR = re.compile(r"@\[(?:local )?simp\]")
 _GUARD_LIMIT_OPTION = re.compile(
     r"set_option (maxRecDepth|maxHeartbeats|synthInstance\.maxSize|synthInstance\.maxHeartbeats) ([0-9]+) in(?![A-Za-z0-9_])"
 )
@@ -98,19 +110,31 @@ def strip_lean_comments(text: str) -> str:
     return "".join(out)
 
 
-def check_source_memory_and_option_guards(
+def check_source_guards(
     text: str,
     raw_len: int,
     *,
     label: str = "",
     max_file_bytes: int = 128 * 1024,
+    forbidden_re: re.Pattern[str] | None = _GUARD_FORBIDDEN,
 ) -> list[str]:
-    """Enforce zero-FP set_option numeric bounds, frequency limits, and tactic proof-bomb guards."""
+    """Scan raw lines including comments. V3 supplies its own policy-driven token scan."""
     errors: list[str] = []
     prefix = f"{label}:" if label else "line "
     lines = [ln[:-1] if ln.endswith("\r") else ln for ln in text.split("\n")]
     max_hb_count = 0
     for line_no, ln in enumerate(lines, 1):
+        if forbidden_re is not None:
+            cleaned = _GUARD_SIMP_ATTR.sub("", _GUARD_LIMIT_OPTION.sub("", ln))
+            bad = forbidden_re.search(cleaned)
+            if bad:
+                token = bad.group(0).strip()
+                if label:
+                    errors.append(f"{prefix}{line_no}: forbidden token {token!r}")
+                else:
+                    errors.append(f'line {line_no}: "{token}" is not allowed in a proof file (code or comment).')
+        if "%" in ln and _MISSING_MODULO_SPACE.search(ln):
+            errors.append(f"{prefix}{line_no}: operator '%' must be surrounded by spaces (use x % y or Nat.mod x y)")
         for opt_m in _GUARD_LIMIT_OPTION.finditer(ln):
             opt_name = opt_m.group(1)
             opt_val = int(opt_m.group(2))
@@ -138,9 +162,6 @@ def check_source_memory_and_option_guards(
                 "(split large ranges into chunks to avoid kernel peak-memory spikes)"
             )
     return errors
-
-
-_GUARD_SIMP_ATTR = re.compile(r"@\[(?:local )?simp\]")
 
 
 _GUARD_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
@@ -224,22 +245,7 @@ def local_check_proof(lean_bytes, gap, repo_root, *, bundle_modules=(), require_
                 f'REFUSED: line {rest_idx + 1}: the word "import" appears after the import header lines.'
             )
 
-    theorems = 0
-    for line_no, line in enumerate(lines, 1):
-        cleaned = _GUARD_SIMP_ATTR.sub("", _GUARD_LIMIT_OPTION.sub("", line))
-        bad = _GUARD_FORBIDDEN.search(cleaned)
-        if bad:
-            token = bad.group(0).strip()
-            hint = " (use Nat.mod x y instead of %)" if re.match(r"^[A-Za-z0-9_]%$", token) else ""
-            raise SystemExit(
-                f'REFUSED: line {line_no}: "{token}" is not allowed in a proof file (code or comment){hint}.'
-            )
-        if _GUARD_THEOREM_LINE.match(line):
-            theorems += 1
-    if require_theorem and theorems == 0:
-        raise SystemExit("REFUSED: the file holds no theorem declaration.")
-
-    guard_errors = check_source_memory_and_option_guards(
+    guard_errors = check_source_guards(
         text,
         len(lean_bytes),
         label="",
@@ -247,6 +253,8 @@ def local_check_proof(lean_bytes, gap, repo_root, *, bundle_modules=(), require_
     )
     if guard_errors:
         raise SystemExit("REFUSED: " + guard_errors[0])
+    if require_theorem and not any(_GUARD_THEOREM_LINE.match(line) for line in lines):
+        raise SystemExit("REFUSED: the file holds no theorem declaration.")
 
 
 def read_submission_sources(repo_root, base, head, gap, kind):

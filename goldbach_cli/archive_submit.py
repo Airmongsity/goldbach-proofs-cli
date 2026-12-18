@@ -29,13 +29,7 @@ from typing import Any
 
 from .config import SITE, authenticated_login, infer_problem_for_gap, submission_telemetry
 from .http_auth import DeskRefusal, NoRedirect, desk, ensure_contributor_pass
-from .lean_guard import (
-    MAX_HEARTBEATS_OPTION_OCCURRENCES_PER_FILE,
-    SET_OPTION_BOUNDS,
-    TACTIC_BOMB_RE,
-    check_source_memory_and_option_guards,
-    strip_lean_comments as _strip_lean_comments,
-)
+from .lean_guard import check_source_guards, space_modulo
 
 MAX_FILE_BYTES = 128 * 1024
 MAX_BUNDLE_BYTES = 16 * 1024 * 1024
@@ -47,24 +41,8 @@ BUNDLE_PATH_RE = re.compile(r"^lean/Conjectures/[A-Z][A-Za-z0-9]*/[A-Z][A-Za-z0-
 IMPORT_LINE_RE = re.compile(r"^import ([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*)[ \t]*$")
 AFTER_IMPORT_RE = re.compile(r"(^|[^A-Za-z0-9_])import([^A-Za-z0-9_]|$)")
 THM_DECL_RE = re.compile(r"^\s*(@\[(local )?simp\] )?((private|protected) )?theorem ")
-LIMIT_OPT_RE = re.compile(
-    r"set_option (maxRecDepth|maxHeartbeats|synthInstance\.maxSize|synthInstance\.maxHeartbeats) ([0-9]+) in(?![A-Za-z0-9_])"
-)
-SIMP_ATTR_RE = re.compile(r"@\[(local )?simp\]")
 INVISIBLE_RE = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
 CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
-
-_B, _A = r"(?<![A-Za-z0-9_])", r"(?![A-Za-z0-9_])"
-FORBIDDEN_RE = re.compile("".join([
-    r'"|[«»]|simproc|builtin_|native|bv_decide|ofReduce|reduceNat|reduceBool',
-    "|" + _B + r"(Lean|System|IO|Elab|Meta|Lake|FS|Process|EIO)" + _A,
-    r"|_root_" + _A + r"|RealWorld|BaseIO|include_str|notation|[A-Za-z0-9_]%|polyrith|initialize|run_cmd|run_tac|run_elab|run_meta|by_elab",
-    "|" + _B + r"elab|" + _B + r"macro|" + _B + "syntax" + _A + "|" + _B + "attribute" + _A,
-    "|" + _B + "axiom" + _A + "|" + _B + "opaque" + _A + r"|unsafe|" + _B + "partial" + _A + r"|sorry|" + _B + "admit" + _A,
-    r"|#[a-z_][a-z_]{2,}|implemented_by|extern",
-    r"|`\([a-z]+\||\$\(|%\[|@\[|register_|declare_|lcProof|lcUnreachable|" + _B + "infix|" + _B + "prefix" + _A + "|" + _B + "postfix" + _A,
-    r"|set_option|binder_predicate|unif_hint|^\s*add_\w+|unseal|compile_inductive|irreducible_def",
-]))
 
 
 def _http_json(
@@ -241,31 +219,22 @@ def validate_bundle(
             if AFTER_IMPORT_RE.search(lines[k]):
                 errors.append(f"{rel}:{k + 1}: word 'import' after import header")
 
-        theorems = 0
-        for k, ln in enumerate(lines, 1):
-            cleaned = SIMP_ATTR_RE.sub("", LIMIT_OPT_RE.sub("", ln))
-            bad = FORBIDDEN_RE.search(cleaned)
-            if bad:
-                errors.append(f"{rel}:{k}: forbidden token {bad.group(0)!r}")
-            if rel == entry:
+        errors.extend(check_source_guards(text, len(raw), label=rel, max_file_bytes=MAX_FILE_BYTES))
+        if rel == entry:
+            theorems = 0
+            for ln in lines:
                 dm = THM_DECL_RE.match(ln)
                 if dm:
                     nm = re.match(r"^[A-Za-z][A-Za-z0-9_.]*", ln[dm.end():])
                     if nm and (nm.group(0) == entry_mod or entry_mod.endswith("." + nm.group(0))):
                         theorems += 1
-        errors.extend(
-            check_source_memory_and_option_guards(
-                text,
-                len(raw),
-                label=rel,
-                max_file_bytes=MAX_FILE_BYTES,
-            )
-        )
-        if rel == entry:
             if theorems == 0:
                 errors.append(f"{rel}: missing theorem {entry_mod}")
             if expected_statement and expected_statement not in text:
-                errors.append(f"{rel}: frozen statement text not found verbatim in entry file")
+                # Only tolerate the spacing inserted by prepare. The frozen
+                # statement used for hashing and Leck remains byte-for-byte intact.
+                if "%" not in expected_statement or space_modulo(expected_statement) not in space_modulo(text):
+                    errors.append(f"{rel}: frozen statement text not found in entry file")
 
     if len(manifest) > 1 and manifest[0]["path"] != entry:
         errors.append(f"entry file {entry} must sort first (got {manifest[0]['path']})")
