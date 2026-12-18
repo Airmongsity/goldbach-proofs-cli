@@ -257,6 +257,49 @@ class StaticGuardBoundsTests(unittest.TestCase):
             self.assertEqual(out_git["preflight"], "PASS")
             self.assertEqual(out_git["file_count"], 1)
 
+    def test_leck_check_single_file_and_module_enforce_static_guards(self) -> None:
+        from goldbach_cli import entrypoint, leck_preflight
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lean_dir = Path(tmp) / "lean"
+            lean_dir.mkdir()
+            (lean_dir / "lakefile.toml").write_text('name = "goldbach"\n', encoding="utf-8")
+            mod = "Conjectures.Goldbach.SingleCheck"
+            lean_file = lean_dir / "Conjectures" / "Goldbach" / "SingleCheck.lean"
+            lean_file.parent.mkdir(parents=True, exist_ok=True)
+            lean_file.write_text(
+                "import Mathlib\n"
+                "theorem Conjectures.Goldbach.SingleCheck (n : Nat) : True := by\n"
+                "  interval_cases n <;> try decide\n",
+                encoding="utf-8",
+            )
+            for target_arg in (str(lean_file), mod):
+                with (
+                    patch.object(leck_preflight, "run_leck_preflight") as mock_run,
+                    patch("sys.argv", ["goldbach_cli.py", "leck", "check", target_arg, "--project", str(lean_dir), "--no-expect"]),
+                ):
+                    with self.assertRaises(SystemExit) as cm:
+                        entrypoint.main()
+                    msg = str(cm.exception)
+                    self.assertIn("proof-bomb", msg)
+                    self.assertIn("split large ranges", msg)
+                    mock_run.assert_not_called()
+
+            lean_file.write_text(
+                "import Mathlib\n"
+                "set_option maxRecDepth 0 in\n"
+                "theorem Conjectures.Goldbach.SingleCheck : True := trivial\n",
+                encoding="utf-8",
+            )
+            with (
+                patch.object(leck_preflight, "run_leck_preflight") as mock_run,
+                patch("sys.argv", ["goldbach_cli.py", "leck", "check", mod, "--project", str(lean_dir), "--no-expect"]),
+            ):
+                with self.assertRaises(SystemExit) as cm:
+                    entrypoint.main()
+                self.assertIn("out of allowed range", str(cm.exception))
+                mock_run.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -134,7 +134,8 @@ def check_source_memory_and_option_guards(
             line_no = stripped[: bomb.start()].count("\n") + 1
             errors.append(
                 f"{prefix}{line_no}: disallowed proof-bomb pattern 'interval_cases/fin_cases <;> try decide' "
-                "(without +kernel): filter invalid cases first (e.g. omega/norm_num) or use 'decide +kernel'"
+                "(without +kernel): filter invalid cases first (e.g. omega/norm_num) or use 'decide +kernel' "
+                "(split large ranges into chunks to avoid kernel peak-memory spikes)"
             )
     return errors
 
