@@ -15,6 +15,12 @@ For the standard task fields, omit `--compact`. For full Lean statement text,
 use `--full-statement`. If an older checkout prints `upgrade_required`, run
 `git pull` in that checkout and retry with `--compact`.
 
+Keep the theorem name from `prepare`, including names ending in `Alternative`.
+The CLI blocks `native_decide`, `decide +native` and `bv_decide`.
+New templates add missing spaces around `%` without changing the frozen task.
+In an existing proof, change `i%p` to `i % p` and rerun the preflight. The CLI
+leaves submitted source files untouched.
+
 ## Highlights
 
 - **Desk workflow & self-healing heartbeats**: `auth`, `tasks`, `prepare`, `claim`, `report` (auto-switches on `409`, supports `--watch`), `renew-report` (auto-recovers on `410` and remaps stale lease IDs), `heartbeat` (self-healing loop with optional `-- <worker cmd>`), `submit`, `status`, `release`, `models`, `review`, `reviews`, `workbench`, `catalogue-status`.
