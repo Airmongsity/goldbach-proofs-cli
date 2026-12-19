@@ -75,7 +75,7 @@ def call(method, path, body=None, dry_run=False, retries=4, tok=None):
     if method == "GET":
         headers["Accept-Encoding"] = "gzip"
     if tok is None:
-        tok = "" if method == "GET" else token()
+        tok = token() if (method != "GET" or path.startswith("/api/v1/tasks")) else ""
     if method != "GET" and not tok:
         return -1, "No verified write credential. Check the approved probe task and GOLDBACH_TOKEN."
     if tok:
@@ -132,10 +132,10 @@ def unwrap(d, keys=("tasks", "items", "data", "results")):
     return None
 
 
-PAGE = 200          # the v1 endpoint caps a page at 200 rows; more is ignored
+PAGE = 50           # full-payload /api/v1/tasks is capped at 50 rows; use summary=1 for up to 200
 
 
-def fetch_all_tasks(status=None, limit=PAGE, attempts=5, query=None):
+def fetch_all_tasks(status=None, limit=PAGE, attempts=5, query=None, summary=False):
     """Page through /api/v1/tasks and return (rows_by_id, report).
 
     `status` must be given explicitly for anything other than open, because the
@@ -156,13 +156,15 @@ def fetch_all_tasks(status=None, limit=PAGE, attempts=5, query=None):
         shortfalls.append("unrecognized status filter")
     while True:
         q = "/api/v1/tasks?limit=%d&offset=%d" % (limit, off)
+        if summary or limit > PAGE:
+            q += "&summary=1"
         if status:
             q += "&status=" + urllib.parse.quote(status)
         if query:
             q += "&q=" + urllib.parse.quote(query)
         code, txt = None, ""
         for i in range(attempts):
-            code, txt = call("GET", q, tok="")
+            code, txt = call("GET", q)
             if code in (200, 429, 502, 503, 504):
                 break
             if i + 1 < attempts:

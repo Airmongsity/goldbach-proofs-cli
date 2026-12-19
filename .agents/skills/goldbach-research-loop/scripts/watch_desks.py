@@ -9,7 +9,7 @@ import time
 import urllib.error
 import urllib.request
 
-from desk_auth import retry_delay
+from desk_auth import get_token, retry_delay
 from desk_response import read_text
 from mols_workflow import register, transition, TERMINAL
 from mols_release_gate import checked_file, split, time_at, unique
@@ -35,6 +35,10 @@ def http_get_json(base_url: str, path: str, retries: int = 5) -> tuple[int, dict
         "Accept-Encoding": "gzip",
         "User-Agent": "goldbach-desk-watch/1.0 (read-only)",
     }
+    if path.startswith("/api/v1/tasks"):
+        tok = get_token(verbose=False)
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
     delay = 5.0
     for attempt in range(retries):
         req = urllib.request.Request(url, headers=headers, method="GET")
@@ -64,7 +68,7 @@ def http_get_json(base_url: str, path: str, retries: int = 5) -> tuple[int, dict
 
 def fetch_all_desk_tasks(base_url: str, slug: str) -> tuple[int, list[dict]]:
     all_tasks, seen = [], set()
-    limit, offset, expected = 200, 0, None
+    limit, offset, expected = 50, 0, None
     while True:
         code, data = http_get_json(
             base_url, f"/api/v1/tasks?desk={slug}&status=all&limit={limit}&offset={offset}"

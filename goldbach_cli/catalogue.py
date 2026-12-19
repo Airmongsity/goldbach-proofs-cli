@@ -59,41 +59,57 @@ def catalogue_status(problem, cache_dir):
 
 
 def list_tasks(problem, limit, *, ready_only=False, include_challenges=False, full_statement=False, compact=False):
-    prefix = "" if problem == "goldbach" else "/problems/" + problem
-    opener = urllib.request.build_opener(NoRedirect())
+    from types import SimpleNamespace
+    from . import v3_control
 
+    client = v3_control.build_client(SimpleNamespace(url=SITE))
+    if not client.token:
+        raise ValueError(
+            "Task listing migrated to authenticated GET /api/v1/tasks. "
+            "Run `gb login --token <token>` or set GB_TOKEN."
+        )
+
+    use_summary = bool(compact or (not full_statement and limit > v3_control.MAX_FULL_TASK_LIST_LIMIT))
+    page_cap = 200 if use_summary else v3_control.MAX_FULL_TASK_LIST_LIMIT
     tasks = []
     payload = None
-    view = "compact" if compact else "full"
+    offset = 0
     while len(tasks) < limit:
-        path = f"/api/tasks?limit={min(100, limit - len(tasks))}"
-        if tasks:
-            path += f"&offset={len(tasks)}"
+        batch_limit = min(page_cap, limit - len(tasks))
+        params = {
+            "desk": problem,
+            "status": "open",
+            "limit": batch_limit,
+            "offset": offset,
+        }
         if ready_only:
-            path += "&ready_only=1"
-        if include_challenges:
-            path += "&include_challenges=1"
-        if full_statement:
-            path += "&full_statement=1"
+            params["ready_only"] = "1"
+        if use_summary:
+            params["summary"] = "1"
         try:
-            url = SITE + prefix + path
-            if view:
-                url += "&view=" + view
-            payload = load_public_json(opener, url)
-        except urllib.error.HTTPError as error:
-            if error.code != 400 or view != "full":
-                raise
-            error.close()
-            view = None
-            payload = load_public_json(opener, SITE + prefix + path)
+            payload = client.request("GET", "/api/v1/tasks", params=params)
+        except v3_control.ApiError as error:
+            raise ValueError(str(error)) from error
         if not isinstance(payload, dict) or not isinstance(payload.get("tasks"), list):
             raise ValueError("Task desk returned malformed JSON payload")
         batch = payload["tasks"]
-        tasks.extend(batch)
-        available = payload.get("available")
-        if not batch or (isinstance(available, int) and len(tasks) >= available):
+        if not include_challenges and not use_summary:
+            filtered = [t for t in batch if not t.get("challenge_only")]
+        else:
+            filtered = batch
+        tasks.extend(filtered)
+        offset += len(batch)
+        total = payload.get("total")
+        if not batch or (isinstance(total, int) and offset >= total):
             break
-    return {**(payload or {"problem": problem, "available": 0}), "tasks": tasks}
+    total_val = payload.get("total", len(tasks)) if isinstance(payload, dict) else len(tasks)
+    return {
+        "problem": problem,
+        "desk": problem,
+        "available": total_val,
+        "total": total_val,
+        "tasks": tasks[:limit],
+    }
 
 
 def matching_task(gap, expected, kind, problem):

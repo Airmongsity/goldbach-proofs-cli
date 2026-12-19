@@ -287,7 +287,9 @@ def _http_probe(client: Client, path: str, *, timeout: float = 20.0) -> tuple[in
     """Perform a raw GET request through the Client's base_url or unix_socket."""
     import gzip as _gzip
 
-    headers = {"User-Agent": "goldbach-proofs-cli-v3/2.9", "Accept-Encoding": "gzip"}
+    headers = {"User-Agent": "goldbach-proofs-cli-v3/2.11", "Accept-Encoding": "gzip"}
+    if client.token:
+        headers["Authorization"] = f"Bearer {client.token}"
     if client.unix_socket:
         conn = UnixHTTPConnection(client.unix_socket, timeout=timeout)
         try:
@@ -345,7 +347,7 @@ def verify_desk_live(client: Client, slug: str) -> dict[str, Any]:
         ("page_zh", f"{base_path}?lang=zh", True),
         ("page_en", f"{base_path}?lang=en", True),
         ("api_overview", f"{base_path}api/overview", False),
-        ("api_tasks", f"{base_path}api/tasks?view=compact&limit=5", False),
+        ("api_tasks", f"/api/v1/tasks?desk={slug}&limit=5&summary=1", False),
     ):
         status, ctype, raw = _http_probe(client, path)
         ok = status == 200 and (
