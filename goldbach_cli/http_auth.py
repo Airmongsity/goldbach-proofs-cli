@@ -436,8 +436,8 @@ def authorize_contributor_device(problem, handle):
         return grant
 
 
-def ensure_contributor_pass(problem, handle, *, gist=None, challenge_token=None, expires_at=None):
-    cached = load_cached_contributor_pass(handle)
+def ensure_contributor_pass(problem, handle, *, gist=None, challenge_token=None, expires_at=None, refresh=False):
+    cached = None if refresh else load_cached_contributor_pass(handle)
     if cached and gist is None:
         return cached
     if gist is not None:

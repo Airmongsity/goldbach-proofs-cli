@@ -364,7 +364,7 @@ class V3ControlTests(unittest.TestCase):
             "tasks": [{"id": "L-goldbach-1", "desk": "goldbach", "points": 5, "readiness": "ready"}],
         }
         with patch.object(v3_control, "build_client", return_value=fake_client):
-            res = catalogue.list_tasks("goldbach", 100, compact=True)
+            res = catalogue.list_tasks("goldbach", 100, compact=True, include_challenges=True)
         self.assertEqual(res["problem"], "goldbach")
         self.assertEqual(res["available"], 1)
         self.assertEqual(res["tasks"][0]["id"], "L-goldbach-1")
@@ -448,7 +448,7 @@ class V3ControlTests(unittest.TestCase):
             patch.object(v3_control, "build_client", return_value=client),
             patch.object(v3_control, "urlopen", return_value=fake_resp) as mock_open,
         ):
-            res = catalogue.list_tasks("goldbach", 100, compact=True)
+            res = catalogue.list_tasks("goldbach", 100, compact=True, include_challenges=True)
         self.assertEqual(res["tasks"][0]["id"], "L-goldbach-pass-1")
         req = mock_open.call_args.args[0]
         self.assertEqual(req.get_header("X-goldbach-auth"), cpass)

@@ -1,0 +1,222 @@
+"""Exercise the same commands a contributor sees, without a live account."""
+
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from goldbach_cli import catalogue, entrypoint, heartbeat, v3_control
+
+
+@contextlib.contextmanager
+def working_directory(root):
+    before = Path.cwd()
+    os.chdir(root)
+    try:
+        yield
+    finally:
+        os.chdir(before)
+
+
+def invoke(*args):
+    output = io.StringIO()
+    with patch.object(sys, "argv", ["goldbach-cli", *args]), contextlib.redirect_stdout(output):
+        entrypoint.main()
+    return output.getvalue()
+
+
+GAP = {
+    "id": "L-erdos-demo",
+    "statement": "True",
+    "module": "Conjectures.Erdos.Demo",
+    "file": "lean/Conjectures/Erdos/Demo.lean",
+    "imports": [],
+}
+
+
+class HeartbeatCommands(unittest.TestCase):
+    def test_only_arguments_after_separator_reach_worker(self):
+        with (
+            patch.object(entrypoint, "authenticated_login", return_value="alice"),
+            patch.object(entrypoint, "run_heartbeat_loop", return_value=0) as run,
+        ):
+            invoke("heartbeat", GAP["id"], "--problem", "erdos", "--interval", "45", "--no-replace",
+                   "--", "python", "-m", "worker", "--problem", "worker-option")
+            args = run.call_args.kwargs
+            self.assertEqual((args["problem"], args["interval"], args["auto_replace"]), ("erdos", 45, False))
+            self.assertEqual(args["worker_argv"], ["python", "-m", "worker", "--problem", "worker-option"])
+            invoke("heartbeat", GAP["id"], "--problem", "erdos")
+            self.assertIsNone(run.call_args.kwargs["worker_argv"])
+
+    def test_auth_failure_never_starts_worker(self):
+        with patch.object(heartbeat.subprocess, "Popen") as start, self.assertRaisesRegex(SystemExit, "login"):
+            heartbeat.run_heartbeat_loop(GAP["id"], problem="erdos", handle="alice",
+                                         auth_pass_fn=unittest.mock.Mock(side_effect=SystemExit("login")),
+                                         worker_argv=["worker"])
+        start.assert_not_called()
+
+    def test_watch_honors_explicit_lease_and_does_not_duplicate_auth(self):
+        with (
+            patch.object(entrypoint, "authenticated_login", return_value="alice"),
+            patch.object(entrypoint, "ensure_contributor_pass", return_value="test") as auth,
+            patch.object(entrypoint, "run_heartbeat_loop", return_value=0) as run,
+        ):
+            invoke("report", GAP["id"], "--watch", "--replace", "87", "--problem", "erdos")
+            self.assertEqual(run.call_args.kwargs["replace_lease_id"], 87)
+            run.call_args.kwargs["auth_pass_fn"]()
+            auth.assert_called_once()
+
+    def test_invalid_options_do_not_reach_a_worker_or_mutate_state(self):
+        with (
+            patch.object(entrypoint, "authenticated_login") as login,
+            patch.object(entrypoint, "submit_gap_archive") as submit,
+            patch.object(entrypoint, "run_heartbeat_loop") as run,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            for args in [
+                ("heartbeat", GAP["id"], "--no-replac"),
+                ("heartbeat", GAP["id"], "--"),
+                ("report", GAP["id"], "--replace", "1", "--no-replace"),
+                ("report", GAP["id"], "--replace", "-1"),
+                ("submit", "proof.zip", "--dry-run", "--cancel"),
+                ("submit-gap", "proof.zip", "--status", "--cancel"),
+                ("submit", "proof.zip", "--status", "--replace"),
+                ("submit", "proof.zip", "--status", "--v3-token", "test"),
+                ("submit", "proof.zip", "--gap", "../demo"),
+                ("submit-gap", "proof.zip", "--problem", "../demo"),
+            ]:
+                with self.subTest(args=args), self.assertRaises(SystemExit) as err:
+                    invoke(*args)
+                self.assertEqual(err.exception.code, 2)
+            login.assert_not_called()
+            run.assert_not_called()
+            submit.assert_not_called()
+
+
+class TaskCommands(unittest.TestCase):
+    def test_compact_skips_challenge_deduplicates_live_pages_and_advances_raw_offset(self):
+        def row(i, **kwargs):
+            return {"id": f"L-erdos-{i}", "desk": "erdos", "challenge_only": False, "points": i,
+                    "statement": "s" * 500, **kwargs}
+
+        pages = [
+            [row(1), row(2, challenge_only=True), row(3)],
+            [row(1, points=9)],
+            [row(4)],
+        ]
+        with patch.object(v3_control, "build_client") as client:
+            req = client.return_value.request
+            req.side_effect = [{"total": 5, "tasks": page} for page in pages]
+            res = json.loads(invoke("tasks", "--problem", "erdos", "--compact", "--limit", "3"))
+            self.assertEqual([r["id"] for r in res["tasks"]], ["L-erdos-1", "L-erdos-3", "L-erdos-4"])
+            self.assertEqual(res["tasks"][0]["points"], 9)
+            self.assertNotIn("statement", res["tasks"][0])
+            self.assertEqual([c.kwargs["params"]["offset"] for c in req.call_args_list], [0, 3, 4])
+            self.assertTrue(all("summary" not in c.kwargs["params"] for c in req.call_args_list))
+            self.assertFalse(res["has_more"])
+
+    def test_full_statement_uses_small_pages_and_allows_explicit_challenges(self):
+        with patch.object(v3_control, "build_client") as client:
+            req = client.return_value.request
+            req.return_value = {"total": 1, "tasks": [{**GAP, "challenge_only": True}]}
+            res = catalogue.list_tasks("erdos", 80, full_statement=True, include_challenges=True)
+            self.assertEqual(res["tasks"][0]["statement"], "True")
+            self.assertEqual(req.call_args.kwargs["params"]["limit"], 50)
+            self.assertNotIn("summary", req.call_args.kwargs["params"])
+            res = catalogue.list_tasks("erdos", 1)
+            self.assertEqual(res["tasks"], [])
+            self.assertEqual(res["available"], 0)
+            self.assertEqual(res["total"], 1)
+
+    def test_shrinking_queue_does_not_request_nonexistent_pages(self):
+        with patch.object(v3_control, "build_client") as client:
+            req = client.return_value.request
+            req.side_effect = [{"total": 3, "tasks": [GAP]}, {"total": 1, "tasks": []}]
+            self.assertEqual(catalogue.list_tasks("erdos", 3)["tasks"], [GAP])
+            self.assertEqual(req.call_count, 2)
+
+    def test_malformed_rows_are_actionable(self):
+        for row in (None, {}, {"id": []}, "oops"):
+            with self.subTest(row=row), patch.object(v3_control, "build_client") as client:
+                client.return_value.request.return_value = {"tasks": [row]}
+                with self.assertRaisesRegex(ValueError, "task"):
+                    catalogue.list_tasks("erdos", 2)
+
+    def test_unauthorized_recovery_uses_current_launcher(self):
+        with patch.object(v3_control, "build_client") as client:
+            client.return_value.request.side_effect = v3_control.ApiError(401, "expired", "Denied")
+            with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as err:
+                invoke("tasks")
+            self.assertEqual(err.exception.code, 1)
+            self.assertIn("goldbach-cli auth", errors.getvalue())
+
+
+class PrepareCommands(unittest.TestCase):
+    def test_prepare_from_empty_directory_without_git_or_gh(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            working_directory(tmp),
+            patch.dict(os.environ, {"PATH": ""}),
+            patch.object(catalogue, "desk", return_value={"gap": GAP, "kind": "prove"}) as desk,
+        ):
+            result = json.loads(invoke("prepare", GAP["id"], "--problem", "erdos"))
+            self.assertEqual(result["gap"], GAP)
+            self.assertIn("theorem Conjectures.Erdos.Demo", result["template"])
+            self.assertFalse(list(Path(tmp).iterdir()))
+            desk.assert_called_once_with("prepare-task", {"gap": GAP["id"], "kind": "prove"}, problem="erdos")
+
+    def test_bad_or_mismatched_targets_are_rejected_without_a_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp, working_directory(tmp):
+            for delta in ({"id": "L-other"}, {"module": None}, {"file": "../Wrong.lean"},
+                          {"imports": ["NotAnImport\nimport Bad"]}, {"statement": ""}):
+                with self.subTest(delta=delta), patch.object(
+                    catalogue, "desk", return_value={"gap": {**GAP, **delta}, "kind": "prove"}
+                ), self.assertRaises(SystemExit):
+                    invoke("prepare", GAP["id"], "--problem", "erdos")
+
+    def test_mismatched_frozen_statement_in_checkout_is_still_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp, working_directory(tmp):
+            subprocess.run(["git", "init", "-q"], check=True)
+            path = Path("research/problems.json")
+            path.parent.mkdir()
+            path.write_text(json.dumps({"erdos": {"gaps": [GAP]}}), encoding="utf-8")
+            subprocess.run(["git", "add", "."], check=True)
+            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                            "commit", "-qm", "fixture"], check=True)
+            with patch.object(catalogue, "desk",
+                              return_value={"gap": {**GAP, "statement": "False"}, "kind": "prove"}):
+                with self.assertRaisesRegex(SystemExit, "local catalogue"):
+                    invoke("prepare", GAP["id"], "--problem", "erdos")
+
+    def test_direct_dry_run_needs_no_gh_and_creates_no_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp, working_directory(tmp):
+            def git(*args):
+                subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                "-c", "core.autocrlf=false", *args], check=True)
+
+            git("init", "-q")
+            path = Path("research/problems.json")
+            path.parent.mkdir()
+            path.write_text(json.dumps({"erdos": {"gaps": [GAP]}}), encoding="utf-8")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            git("update-ref", "refs/remotes/origin/main", "HEAD")
+            git("switch", "-qc", "work")
+            proof = Path(GAP["file"])
+            proof.parent.mkdir(parents=True)
+            proof.write_bytes(b"import Mathlib\ntheorem Conjectures.Erdos.Demo : True := trivial\n")
+            git("add", ".")
+            git("commit", "-qm", "proof")
+            with (
+                patch.object(catalogue, "desk", return_value={"gap": GAP, "kind": "prove"}),
+                patch.object(catalogue, "authenticated_login", side_effect=AssertionError("unexpected gh")),
+            ):
+                result = json.loads(invoke("submit", "--gap", GAP["id"], "--dry-run"))
+            self.assertEqual(result["preflight"], "PASS")
+            self.assertFalse(list(Path(".git").glob("goldbach-direct-*")))

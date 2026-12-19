@@ -37,7 +37,7 @@ from .http_auth import desk, ensure_contributor_pass, post_control_plane_hard_fl
 from .models import fetch_models, lint_model_id, print_models
 from .catalogue import (
     catalogue_status,
-    direct_receipt_path,
+    direct_receipt,
     list_tasks,
     prepared_task,
     template_text,
@@ -70,6 +70,20 @@ from .heartbeat import (
 )
 
 
+def _heartbeat_auth(problem, handle):
+    # On HTTP 401 the loop requests one refresh. Re-reading the same cached
+    # value would immediately fail again.
+    refresh = False
+
+    def get_pass():
+        nonlocal refresh
+        value = ensure_contributor_pass(problem, handle, refresh=refresh)
+        refresh = True
+        return value
+
+    return get_pass
+
+
 def main():
     if len(sys.argv) >= 2 and sys.argv[1] == "v3":
         v3_control_main(sys.argv[2:], prog="goldbach_cli.py v3")
@@ -77,11 +91,26 @@ def main():
     if len(sys.argv) >= 2 and sys.argv[1] == "mcp":
         mcp_server_main(sys.argv[2:], prog="goldbach_cli.py mcp")
         return
-    parser = argparse.ArgumentParser(prog="goldbach_cli.py", description=__doc__)
+    parser = argparse.ArgumentParser(
+        prog="goldbach_cli.py",
+        description="Goldbach Research CLI | 选题、准备 Lean 模板、保密提交与核验",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Start here (Python 3.10+):\n"
+            "  auth                            Sign in as a contributor with GitHub CLI\n"
+            "  tasks --compact --limit 5       Shortlist open tasks (add --problem DESK)\n"
+            "  prepare ID                      Read the frozen statement and template\n"
+            "  submit PATH --gap ID --dry-run  Validate a file or bundle without upload\n"
+            "  submit PATH --gap ID --status   Check a saved path submission\n"
+            "For Git submissions, work in the proof repository, not the CLI checkout.\n"
+            "Use COMMAND --help for options. The same commands work with python -m goldbach_cli."
+        ),
+    )
     parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     modes = parser.add_subparsers(dest="action", required=True)
     auth = modes.add_parser("auth", help="authorize the current GitHub CLI account for submissions")
     auth.add_argument("--problem", default="goldbach", help="problem desk slug, default goldbach")
+    auth.add_argument("--refresh", action="store_true", help="request a new pass even if the cached pass has not expired")
     request = modes.add_parser("claim", help="claim a lemma and create its dedicated branch")
     request.add_argument("gap", nargs="?")
     request.add_argument("--candidates", nargs="+", metavar="ID")
@@ -92,8 +121,9 @@ def main():
     prepare.add_argument("--kind", choices=("prove", "cut", "refute"), default="prove")
     report = modes.add_parser("report", help="show that you are working on this task (auto-switches on 409 by default)")
     report.add_argument("gap")
-    report.add_argument("--replace", type=int, metavar="LEASE_ID", help="switch a specific report lease to this task")
-    report.add_argument("--no-replace", action="store_true", help="fail with 409 instead of auto-switching if already reporting another task")
+    switch = report.add_mutually_exclusive_group()
+    switch.add_argument("--replace", type=int, metavar="LEASE_ID", help="switch a specific report lease to this task")
+    switch.add_argument("--no-replace", action="store_true", help="fail with 409 instead of auto-switching if already reporting another task")
     report.add_argument("--watch", action="store_true", help="keep renewing this report in a self-healing loop")
     report.add_argument("--interval", type=int, default=DEFAULT_HEARTBEAT_INTERVAL, help="renew interval in seconds for --watch (default: 60)")
     renew = modes.add_parser("renew-report", help="renew your current task report (self-heals on 410 using saved or --gap task ID)")
@@ -101,14 +131,16 @@ def main():
     renew.add_argument("--gap", help="task ID for automatic re-registration if the lease expired")
     renew.add_argument("--no-recover", action="store_true", help="fail with 410 instead of auto-recovering expired leases")
     renew.add_argument("--replace", action="store_true", help="allow recovery to switch away from another active task")
-    heartbeat_cmd = modes.add_parser("heartbeat", help="run a self-healing display heartbeat loop (optionally wrapping a foreground worker)")
+    heartbeat_cmd = modes.add_parser(
+        "heartbeat", allow_abbrev=False, help="keep a display report alive (optional worker after --)",
+        epilog="Example: heartbeat ID --problem erdos --interval 60 -- python worker.py",
+    )
     heartbeat_cmd.add_argument("gap")
     heartbeat_cmd.add_argument("--interval", type=int, default=DEFAULT_HEARTBEAT_INTERVAL, help="renew interval in seconds (default: 60)")
     heartbeat_cmd.add_argument("--no-replace", action="store_true", help="fail instead of auto-switching if already reporting another task")
-    heartbeat_cmd.add_argument("worker", nargs=argparse.REMAINDER, help="optional foreground worker command after --")
     for sub in (prepare, report, renew, heartbeat_cmd):
         sub.add_argument("--problem", help="research desk slug")
-    listing = modes.add_parser("tasks", help="list available tasks without making a claim")
+    listing = modes.add_parser("tasks", help="list open tasks with a contributor pass or v3 token, without claiming")
     listing.add_argument("--problem", default="goldbach", help="problem slug, e.g. twin-primes")
     listing.add_argument("--limit", type=int, default=20)
     listing.add_argument("--ready-only", action="store_true",
@@ -116,10 +148,10 @@ def main():
     listing.add_argument("--include-challenges", action="store_true",
                          help="include challenge_only open research problems in the listing")
     listing_view = listing.add_mutually_exclusive_group()
-    listing_view.add_argument("--compact", action="store_true",
-                              help="request a smaller listing with task summaries")
+    listing_view.add_argument("--compact", "--summary", action="store_true",
+                              help="return only summary fields (automatic above 50 unless --full-statement)")
     listing_view.add_argument("--full-statement", action="store_true",
-                         help="include the full Lean statement text instead of a preview")
+                         help="keep full task fields and Lean statements even above 50 results")
     catalogue = modes.add_parser("catalogue-status", help="read public proof and assignment status using a cached manifest")
     catalogue.add_argument("--problem", default="goldbach")
     modes.add_parser("open-pr", help="open a legacy route-labelled proof PR after pushing the branch")
@@ -284,13 +316,35 @@ def main():
     leck_check.add_argument("--leck-version", default=None, help=f"Leck release version (default: {DEFAULT_LECK_VERSION})")
     leck_check.add_argument("--leck-bin", default=None, help="Path to an existing local leck executable")
 
+    modes.add_parser("mcp", help="local stdio MCP server for task discovery, exchange and publishing")
     v3_cmd = modes.add_parser(
         "v3",
         help="v3 Control-Plane (/api/v1/*) task publishing, route management, and token CLI (formerly gb.py)",
         add_help=False,
     )
     v3_cmd.add_argument("v3_args", nargs=argparse.REMAINDER)
-    args = parser.parse_args()
+    argv = sys.argv[1:]
+    worker_argv = None
+    if argv[:1] == ["heartbeat"] and "--" in argv:
+        split = argv.index("--")
+        argv, worker_argv = argv[:split], argv[split + 1:]
+        if not worker_argv:
+            parser.error("heartbeat requires a worker command after --")
+    args = parser.parse_args(argv)
+    if getattr(args, "problem", None) is not None and not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", args.problem):
+        parser.error("Provide a valid problem slug.")
+    if getattr(args, "gap", None) is not None and not GAP_ID.fullmatch(args.gap):
+        parser.error("invalid Goldbach lemma ID")
+    if args.action == "claim" and args.candidates and not all(GAP_ID.fullmatch(i) for i in args.candidates):
+        parser.error("invalid Goldbach lemma ID in --candidates")
+    if args.action == "report" and args.replace is not None and args.replace <= 0:
+        parser.error("--replace requires a positive lease ID")
+    if args.action in ("submit", "submit-gap"):
+        if sum((args.status, args.cancel, args.dry_run)) > 1:
+            parser.error("choose only one of --status, --cancel and --dry-run")
+        if (args.status or args.cancel) and (args.v3_token or args.replace or args.leck):
+            parser.error("Desk --status/--cancel cannot be combined with --v3-token, --replace or --leck. "
+                         "For v3 use v3 status or v3 cancel with the submission ID.")
     if args.action == "v3":
         v3_control_main(args.v3_args, prog="goldbach_cli.py v3")
         return
@@ -324,30 +378,26 @@ def main():
     direct = args.action in ("submit", "status", "cancel") and args.gap is not None
     if direct or args.action in ("prepare", "report", "renew-report", "heartbeat"):
         ident = getattr(args, "gap", None)
-        if ident is not None and not GAP_ID.fullmatch(ident):
-            parser.error("invalid Goldbach lemma ID")
         if args.action == "renew-report" and args.problem is None and ident is None:
             resolved_problem = None
         else:
             args.problem = infer_problem_for_gap(ident, args.problem)
-            if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", args.problem):
-                parser.error("Provide a valid problem slug.")
             resolved_problem = args.problem
         if args.action == "prepare":
-            gap = prepared_task(ident, args.kind, args.problem, "HEAD")
+            gap = prepared_task(ident, args.kind, args.problem)
             print(json.dumps({"gap": gap, "template": template_text(gap, args.kind)}, ensure_ascii=False, indent=2))
             return
         if args.action == "report":
             handle = authenticated_login()
-            auth_pass = ensure_contributor_pass(args.problem, handle)
             if args.watch:
                 rc = run_heartbeat_loop(
                     ident,
                     problem=args.problem,
                     handle=handle,
-                    auth_pass_fn=lambda: ensure_contributor_pass(args.problem, handle),
+                    auth_pass_fn=_heartbeat_auth(args.problem, handle),
                     interval=args.interval,
                     auto_replace=not args.no_replace,
+                    replace_lease_id=args.replace,
                 )
                 if rc:
                     raise SystemExit(rc)
@@ -356,15 +406,13 @@ def main():
                 ident,
                 problem=args.problem,
                 handle=handle,
-                auth_pass=auth_pass,
+                auth_pass=ensure_contributor_pass(args.problem, handle),
                 replace_lease_id=args.replace,
                 auto_replace=not args.no_replace,
             )
             print(json.dumps(res, ensure_ascii=False))
             return
         if args.action == "renew-report":
-            if args.problem is not None and not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", args.problem):
-                parser.error("Provide a valid problem slug.")
             handle = authenticated_login()
             auth_problem = resolved_problem or "goldbach"
             auth_pass = ensure_contributor_pass(auth_problem, handle)
@@ -381,12 +429,11 @@ def main():
             return
         if args.action == "heartbeat":
             handle = authenticated_login()
-            worker_argv = args.worker[1:] if args.worker[:1] == ["--"] else args.worker
             rc = run_heartbeat_loop(
                 ident,
                 problem=args.problem,
                 handle=handle,
-                auth_pass_fn=lambda: ensure_contributor_pass(args.problem, handle),
+                auth_pass_fn=_heartbeat_auth(args.problem, handle),
                 interval=args.interval,
                 worker_argv=worker_argv or None,
                 auto_replace=not args.no_replace,
@@ -397,18 +444,14 @@ def main():
         if getattr(args, "pr", None) is not None:
             parser.error("Submit the proof privately when using --gap.")
     if args.action == "auth":
-        if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", args.problem):
-            parser.error("Provide a valid problem slug.")
         try:
             handle = authenticated_login()
         except (OSError, subprocess.CalledProcessError):
             parser.exit(1, "Sign in first with GitHub CLI (`gh auth login --hostname github.com`).\n")
-        ensure_contributor_pass(args.problem, handle)
+        ensure_contributor_pass(args.problem, handle, refresh=args.refresh)
         print(f"Goldbach contributor authorization is ready for @{handle}.")
         return
     if args.action == "catalogue-status":
-        if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", args.problem):
-            parser.error("Provide a valid problem slug.")
         try:
             cache_dir = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "goldbach" / "manifests-v1"
             result = catalogue_status(args.problem, cache_dir)
@@ -417,8 +460,8 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
         return
     if args.action == "tasks":
-        if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", args.problem) or args.limit < 1:
-            parser.error("Provide a valid problem slug and a positive limit.")
+        if args.limit < 1:
+            parser.error("Provide a positive limit.")
         try:
             tasks = list_tasks(
                 args.problem,
@@ -446,14 +489,10 @@ def main():
         print_models(payload, as_json=args.json, providers_only=args.providers)
         return
     if args.action == "flag-hard":
-        if not GAP_ID.fullmatch(args.gap):
-            parser.error("invalid Goldbach lemma ID")
         reason = " ".join(str(args.reason or "").split())
         if not 4 <= len(reason) <= 15:
             parser.error(f"--reason must be 4..15 Unicode characters (got {len(reason)})")
         args.problem = infer_problem_for_gap(args.gap, args.problem)
-        if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", args.problem):
-            parser.error("Provide a valid problem slug.")
         bearer = (args.v3_token or "").strip()
         auth_pass = None if bearer else ensure_contributor_pass(args.problem, authenticated_login())
         res = post_control_plane_hard_flag(
@@ -493,10 +532,6 @@ def main():
         if args.reason not in RELEASE_REASONS:
             parser.error(f"invalid release reason '{args.reason}'; choose from: {', '.join(sorted(RELEASE_REASONS))}")
         if args.recover:
-            if args.problem and not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", args.problem):
-                parser.error("Provide a valid problem slug.")
-            if args.gap and not GAP_ID.fullmatch(args.gap):
-                parser.error("invalid Goldbach lemma ID")
             recover_lease(
                 args.reason,
                 problem=args.problem,
@@ -508,14 +543,24 @@ def main():
                 expires_at=args.expires,
             )
             return
-    git_dir = Path(command("git", "rev-parse", "--absolute-git-dir"))
-    path = direct_receipt_path(git_dir, args) if direct else git_dir / "goldbach-lease.json"
+    try:
+        git_dir = Path(command("git", "rev-parse", "--absolute-git-dir"))
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        parser.exit(1, "This command needs Git and the goldbach-proofs checkout. "
+                    "For a file or bundle, use submit PATH --gap ID.\n")
+    if args.action == "claim" or (args.action == "submit" and direct):
+        if not command("git", "ls-tree", "HEAD", "--", "research/gaps.json", "research/problems.json"):
+            parser.exit(1, "Run this from the root of the goldbach-proofs repository. "
+                        "To submit without a Git checkout use submit PATH --gap ID.\n")
+    state = None
+    if direct:
+        path, state = direct_receipt(git_dir, args)
+    else:
+        path = git_dir / "goldbach-lease.json"
     if args.action == "claim":
-        if args.gap and not GAP_ID.fullmatch(args.gap):
-            parser.error("invalid Goldbach lemma ID")
         claim(path, args.gap, args.problem, args.kind, args.candidates)
         return
-    if not path.is_file():
+    if state is None and not path.is_file():
         pending_file = pending_claim_path(path)
         if args.action == "release" and pending_file.is_file():
             pending = json.loads(pending_file.read_text(encoding="utf-8"))
@@ -531,7 +576,8 @@ def main():
                 )
                 return
         parser.error("no lease in this checkout; run claim first (or `release --recover` to reclaim a lost checkout)")
-    state = load_lease(path)
+    if state is None:
+        state = load_lease(path)
     if args.action == "workbench":
         instance = args.instance if args.instance is not None else secrets.token_hex(16)
         if not re.fullmatch(r"[0-9a-f]{32}", instance):
@@ -626,6 +672,10 @@ def run() -> None:
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     try:
         main()
+    except FileNotFoundError as error:
+        if error.filename == "gh":
+            raise SystemExit("GitHub CLI (gh) is missing. Install gh, then run gh auth login --hostname github.com.") from None
+        raise SystemExit(f"File or command not found: {error.filename or error}") from None
     except subprocess.CalledProcessError as error:
         if error.stderr:
             stderr = error.stderr.decode("utf-8", "replace") if isinstance(error.stderr, bytes) else error.stderr

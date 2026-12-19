@@ -112,7 +112,8 @@ COMPILE_PROFILES = (
 REPO = "CGandGameEngineLearner/goldbach-proofs"
 
 
-SITE = os.environ.get("GOLDBACH_SITE", "https://www.goldbach.tech").rstrip("/")
+DEFAULT_SITE = "https://www.goldbach.tech"
+SITE = os.environ.get("GOLDBACH_SITE", "").strip().rstrip("/") or DEFAULT_SITE
 
 
 GAP_ID = re.compile(r"L-[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -236,14 +237,17 @@ def infer_problem_for_gap(requested, problem):
     generated = re.fullmatch(r"L-([a-z]+(?:-[a-z]+)*)-cut-[0-9a-f]{24}", requested)
     if generated:
         return generated[1]
-    problems_file = cli_repo_root() / "research" / "problems.json"
+    # The CLI and proof repository are separate checkouts.
+    problems_file = Path.cwd() / "research" / "problems.json"
     if problems_file.is_file():
         try:
             problems = json.loads(problems_file.read_text(encoding="utf-8"))
             for slug, config in problems.items():
-                if any(task["id"] == requested for task in config.get("gaps", ())):
+                if re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug) and any(
+                    task["id"] == requested for task in config.get("gaps", ())
+                ):
                     return slug
-        except (OSError, ValueError):
+        except (OSError, ValueError, AttributeError, KeyError, TypeError):
             pass
     return "goldbach"
 

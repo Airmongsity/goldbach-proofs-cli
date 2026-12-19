@@ -78,11 +78,11 @@ def claim(path, requested, problem, kind="prove", candidates=None):
                 problem = next((slug for slug in sorted(problems.keys(), key=len, reverse=True)
                                 if requested.startswith(f"L-{slug}-")), "goldbach")
             problem = problem or "goldbach"
-        if problem != "goldbach" and problem not in problems:
-            raise SystemExit("Unknown research problem.")
+        # Dynamic desks may be newer than research/problems.json. The Desk
+        # checks existence and matching_task still validates each target.
     problem = problem or "goldbach"
     registry = (json.loads(command("git", "show", f"{base}:research/gaps.json"))
-                if problem == "goldbach" else problems[problem])
+                if problem == "goldbach" else problems.get(problem, {"gaps": []}))
     handle = authenticated_login()
     pending_file = pending_claim_path(path)
     token = None

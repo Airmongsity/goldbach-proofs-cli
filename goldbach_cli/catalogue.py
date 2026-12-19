@@ -23,6 +23,7 @@ from .config import (
     GAP_ID,
     SITE,
     authenticated_login,
+    cli_command,
     command,
     current_branch,
     save,
@@ -62,61 +63,82 @@ def list_tasks(problem, limit, *, ready_only=False, include_challenges=False, fu
     from types import SimpleNamespace
     from . import v3_control
 
-    target_url = os.environ.get("GOLDBACH_SITE", "").strip().rstrip("/") or None
-    client = v3_control.build_client(SimpleNamespace(url=target_url))
+    if limit < 1:
+        raise ValueError("Task limit must be positive")
+    client = v3_control.build_client(SimpleNamespace(url=SITE))
+    auth_hint = (
+        f"Run {cli_command('auth', '--problem', problem, '--refresh')} for a contributor pass "
+        "or configure a matching v3 bearer token (GB_TOKEN)."
+    )
     if not client.token and not getattr(client, "contributor_pass", ""):
-        raise ValueError(
-            "Task listing migrated to authenticated GET /api/v1/tasks. "
-            "Run `python goldbach_cli.py auth` (GitHub contributor pass), "
-            "`gb login --token <token>`, or set GB_TOKEN / GOLDBACH_AUTH_PASS."
-        )
+        raise ValueError(f"GET /api/v1/tasks requires authentication. {auth_hint}")
 
-    use_summary = bool(compact or (not full_statement and limit > v3_control.MAX_FULL_TASK_LIST_LIMIT))
+    # Server summaries lack challenge_only. To exclude research challenges we
+    # must filter full pages, then project compact fields locally. No per-ID scan.
+    compact = compact or (not full_statement and limit > v3_control.MAX_FULL_TASK_LIST_LIMIT)
+    use_summary = compact and include_challenges
     page_cap = 200 if use_summary else v3_control.MAX_FULL_TASK_LIST_LIMIT
-    tasks = []
-    payload = None
+    rows = {}
     offset = 0
-    while len(tasks) < limit:
-        batch_limit = min(page_cap, limit - len(tasks))
-        params = {
-            "desk": problem,
-            "status": "open",
-            "limit": batch_limit,
-            "offset": offset,
-        }
+    total = None
+    batch = []
+    while len(rows) < limit:
+        batch_limit = min(page_cap, limit - len(rows))
+        params = {"desk": problem, "status": "open", "limit": batch_limit, "offset": offset}
         if ready_only:
             params["ready_only"] = "1"
         if use_summary:
             params["summary"] = "1"
         try:
-            payload = client.request("GET", "/api/v1/tasks", params=params)
+            page = client.request("GET", "/api/v1/tasks", params=params)
         except v3_control.ApiError as error:
-            raise ValueError(str(error)) from error
-        if not isinstance(payload, dict) or not isinstance(payload.get("tasks"), list):
-            raise ValueError("Task desk returned malformed JSON payload")
-        batch = payload["tasks"]
-        if not include_challenges and not use_summary:
-            filtered = [t for t in batch if not t.get("challenge_only")]
-        else:
-            filtered = batch
-        tasks.extend(filtered)
-        offset += len(batch)
-        total = payload.get("total")
-        if not batch or (isinstance(total, int) and offset >= total):
+            hint = f" {auth_hint}" if error.status == 401 else ""
+            raise ValueError(f"{error}{hint}") from error
+        if not isinstance(page, dict) or not isinstance(page.get("tasks"), list):
+            raise ValueError("Malformed task listing: expected an object containing a tasks array")
+        batch = page["tasks"]
+        count = page.get("total")
+        total = count if type(count) is int and count >= 0 else None
+        if not batch:
             break
-    total_val = payload.get("total", len(tasks)) if isinstance(payload, dict) else len(tasks)
+        before = len(rows)
+        for row in batch:
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]:
+                raise ValueError("Malformed task listing: each task needs an ID")
+            ident = row["id"]
+            if (not include_challenges and row.get("challenge_only")) or row.get("claims_closed"):
+                rows.pop(ident, None)
+                continue
+            if compact:
+                fields = ("id", "desk", "status", "statement_sha256", "updated_at",
+                          "points", "readiness", "challenge_only", "hard_flag")
+                row = {key: row[key] for key in fields if key in row}
+            rows[ident] = row
+        # The queue may move between pages. Preserve first-seen order and
+        # newest values, counting server rows (including duplicates) for offset.
+        offset += len(batch)
+        if total is not None and offset >= total:
+            break
+        if total is None and (len(batch) < batch_limit or len(rows) <= before):
+            break
+
+    tasks = list(rows.values())[:limit]
     return {
-        "problem": problem,
-        "desk": problem,
-        "available": total_val,
-        "total": total_val,
-        "tasks": tasks[:limit],
+        "problem": problem, "desk": problem,
+        "available": len(tasks), "total": total if total is not None else offset,
+        "has_more": bool(batch) and total is not None and offset < total,
+        "tasks": tasks,
     }
 
 
 def matching_task(gap, expected, kind, problem):
-    ident, statement, module = (gap.get(key, "") for key in ("id", "statement", "module"))
-    if not GAP_ID.fullmatch(ident) or not statement or not isinstance(module, str):
+    if not isinstance(gap, dict):
+        return False
+    ident, statement, module = (gap.get(key) for key in ("id", "statement", "module"))
+    imports = gap.get("imports", [])
+    if (not isinstance(ident, str) or not GAP_ID.fullmatch(ident)
+            or not isinstance(statement, str) or not statement.strip() or not isinstance(module, str)
+            or not isinstance(imports, list) or not all(isinstance(name, str) for name in imports)):
         return False
     if expected:
         if any(gap.get(key) != expected.get(key) for key in ("statement", "imports")):
@@ -197,31 +219,52 @@ def remove_released_stub(gap, kind):
     return True
 
 
-def prepared_task(ident, kind, problem, base, cut_id=None):
+def _catalogue_path(problem):
+    return "research/gaps.json" if problem == "goldbach" else "research/problems.json"
+
+
+def _has_catalogue(problem):
+    """A standalone read can run outside Git. Git submissions still require a registry."""
+    try:
+        return bool(command("git", "ls-tree", "--full-tree", "HEAD", "--", _catalogue_path(problem)))
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        return False
+
+
+def prepared_task(ident, kind, problem, base=None, cut_id=None):
     request = {"gap": ident, "kind": kind}
     if kind == "cut":
         request["cut_id"] = cut_id or secrets.token_hex(12)
     response = desk("prepare-task", request, problem=problem)
-    gap = response["gap"]
-    registry = (
-        json.loads(command("git", "show", f"{base}:research/gaps.json"))
-        if problem == "goldbach"
-        else json.loads(command("git", "show", f"{base}:research/problems.json")).get(problem, {"gaps": []})
-    )
+    gap = response.get("gap")
+    if not isinstance(gap, dict) or gap.get("id") != ident or response.get("kind") != kind:
+        raise SystemExit("Desk prepare-task returned the wrong task or kind. Check --problem and --kind.")
+    if base is None and not _has_catalogue(problem):
+        # There is no comparison to a local checkout here. Validate the target
+        # shape using the dynamic-task rules before rendering a read-only stub.
+        if not matching_task({**gap, "dynamic": True}, None, kind, problem):
+            raise SystemExit("Desk prepare-task returned an invalid module, path, statement or imports.")
+        return gap
+
+    registry = json.loads(command("git", "show", f"{base or 'HEAD'}:{_catalogue_path(problem)}"))
+    if problem != "goldbach":
+        registry = registry.get(problem, {"gaps": []})
     expected = next((entry for entry in registry["gaps"] if entry["id"] == ident), None)
-    if gap.get("id") != ident or response.get("kind") != kind or not matching_task(gap, expected, kind, problem):
-        raise SystemExit("The published target differs from the local catalogue. Update the checkout and retry.")
+    if not matching_task(gap, expected, kind, problem):
+        raise SystemExit("The published target differs from the local catalogue. Update the proof checkout and retry.")
     return gap
 
 
-def direct_receipt_path(git_dir, args):
+def direct_receipt(git_dir, args):
     head = command("git", "rev-parse", "HEAD")
     key = hashlib.sha256("\n".join([args.problem, args.gap, args.kind, head]).encode()).hexdigest()
     path = git_dir / f"goldbach-direct-{key}.json"
     if path.is_file():
-        return path
+        return path, None
     if args.action in ("status", "cancel"):
-        raise SystemExit("No direct submission receipt for this task at the current commit.")
+        raise SystemExit("No direct submission receipt for this task at the current commit. "
+                         "Check --problem, --kind and HEAD. For a claim use status without --gap. "
+                         "For an archive use submit PATH --gap ID --status.")
     base = command("git", "merge-base", "HEAD", "origin/main")
     cut_id = None
     if args.kind == "cut":
@@ -238,9 +281,10 @@ def direct_receipt_path(git_dir, args):
         "gap": gap,
         "base": base,
         "branch": current_branch(),
-        "handle": authenticated_login(),
-        "token": secrets.token_urlsafe(32),
     }
+    if args.dry_run:
+        return path, state
+    state.update(handle=authenticated_login(), token=secrets.token_urlsafe(32))
     # Publish a complete receipt once, even when two processes submit this checkout concurrently.
     fd, tmp = tempfile.mkstemp(dir=git_dir)
     try:
@@ -252,4 +296,4 @@ def direct_receipt_path(git_dir, args):
             pass
     finally:
         os.unlink(tmp)
-    return path
+    return path, None
