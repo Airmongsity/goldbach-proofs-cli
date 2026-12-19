@@ -32,6 +32,7 @@ from .config import (
 )
 from .http_auth import LEGACY_SITES, load_latest_cached_contributor_pass
 from .lean_guard import FORBIDDEN_DECIDE_RE, check_source_guards, space_modulo
+from .proof_files import policy_limit, read_proof_source
 
 DEFAULT_URL = DEFAULT_SITE
 MAX_FULL_TASK_LIST_LIMIT = 50
@@ -357,57 +358,11 @@ def build_client(args: argparse.Namespace, *, warn: bool = True) -> Client:
     return Client(url, token=token, unix_socket=sock, contributor_pass=cpass)
 
 
-def collect_submission_files(source_path: Path, entry_file: str) -> dict[str, bytes]:
-    """Read either a single .lean file or a directory of .lean files into {relpath: bytes}."""
-    p = source_path.resolve()
-    if not p.exists():
-        raise SystemExit(f"Path does not exist: {source_path}")
-    if p.is_file():
-        return {entry_file: p.read_bytes()}
-
-    entry_name = Path(entry_file).name
-    entry_stem = Path(entry_file).stem
-    entry_prefix = entry_file[:-len(".lean")] + "/"
-
-    def check_path(f: Path) -> None:
-        if f.is_symlink() or not f.resolve().is_relative_to(p):
-            raise SystemExit(f"Symlink or path outside source directory: {f}")
-
-    lean_files = []
-    for f in sorted(p.rglob("*.lean")):
-        check_path(f)
-        if f.is_file():
-            lean_files.append(f)
-    if not lean_files:
-        raise SystemExit(f"No .lean files found under {source_path}")
-
-    files: dict[str, bytes] = {}
-    root_entry = p / entry_name
-    if root_entry.is_file():
-        files[entry_file] = root_entry.read_bytes()
-        for f in lean_files:
-            if f == root_entry:
-                continue
-            rel = f.relative_to(p).as_posix()
-            if rel.startswith(entry_stem + "/"):
-                rel = rel[len(entry_stem) + 1 :]
-            files[entry_prefix + rel] = f.read_bytes()
-    else:
-        exact = p / entry_file
-        if exact.is_file():
-            check_path(exact)
-            files[entry_file] = exact.read_bytes()
-            helper_dir = exact.with_suffix("")
-            if helper_dir.is_dir():
-                for f in sorted(helper_dir.rglob("*.lean")):
-                    check_path(f)
-                    if f.is_file():
-                        files[f.relative_to(p).as_posix()] = f.read_bytes()
-        else:
-            raise SystemExit(
-                f"Directory {source_path} must contain {entry_name} (entry file) or {entry_file}"
-            )
-    return files
+def collect_submission_files(
+    source_path: Path, entry_file: str, *, policy: dict | None = None,
+) -> dict[str, bytes]:
+    """Read a standalone source, flat proof directory, checkout or structured archive."""
+    return read_proof_source(source_path, explicit_entry=entry_file, policy=policy, target_layout=True)
 
 
 def pack_gbdl_v2(files: dict[str, bytes]) -> bytes:
@@ -452,6 +407,8 @@ def local_preflight(
     opt_re = re.compile(policy_doc["allowed_set_option_pattern"]) if policy_doc.get("allowed_set_option_pattern") else ALLOWED_SET_OPTION_RE
     invis_re = re.compile(policy_doc["invisible_char_pattern"]) if policy_doc.get("invisible_char_pattern") else INVISIBLE_CHAR_RE
 
+    if entry_file not in files:
+        errors.append(f"missing entry file {entry_file!r}")
     if len(files) > max_files:
         errors.append(f"too many files ({len(files)} > {max_files})")
     if kind not in ("prove", "refute") and len(files) > 1:
@@ -484,9 +441,12 @@ def local_preflight(
                 f"{relpath}: exceeds {max_file} bytes ({max_file // 1024} KiB); "
                 f"split into helper modules under {entry_prefix or '<entry>/'}"
             )
-        if relpath != entry_file and entry_prefix and relpath.startswith(entry_prefix):
+        if relpath != entry_file:
             sub = relpath[len(entry_prefix):]
-            if sub.count("/") > max_subdir_depth:
+            if (not entry_prefix or not relpath.startswith(entry_prefix)
+                    or not re.fullmatch(r"[A-Z][A-Za-z0-9_]*(?:/[A-Z][A-Za-z0-9_]*)*\.lean", sub)):
+                errors.append(f"{relpath}: helper module must live under {entry_prefix}*.lean")
+            elif sub.count("/") > max_subdir_depth:
                 errors.append(f"{relpath}: helper subdirectory depth exceeds {max_subdir_depth}")
         cur_mod = ".".join(Path(relpath).with_suffix("").parts[1:]) if Path(relpath).parts[:1] == ("lean",) and relpath.endswith(".lean") else ""
         if cur_mod:
@@ -684,7 +644,7 @@ def cmd_check(args: argparse.Namespace) -> None:
     prep = client.request("POST", "/api/v1/prepare", json_body={"task_id": args.task_id, "kind": args.kind})
     pol = client.request("GET", "/api/v1/policy")
     verified = set(client.fetch_verified_imports().keys())
-    files = collect_submission_files(Path(args.path), prep["target_file"])
+    files = collect_submission_files(Path(args.path), prep["target_file"], policy=pol)
     errs = local_preflight(
         files,
         entry_file=prep["target_file"],
@@ -725,10 +685,10 @@ def _wait_submission(client: Client, sub_id: str, *, poll_interval: float = 2.0,
 def cmd_submit(args: argparse.Namespace) -> None:
     client = build_client(args)
     prep = client.request("POST", "/api/v1/prepare", json_body={"task_id": args.task_id, "kind": args.kind})
-    files = collect_submission_files(Path(args.path), prep["target_file"])
+    pol = {} if args.skip_preflight else client.request("GET", "/api/v1/policy")
+    files = collect_submission_files(Path(args.path), prep["target_file"], policy=pol)
 
     if not args.skip_preflight:
-        pol = client.request("GET", "/api/v1/policy")
         verified = set(client.fetch_verified_imports())
         errs = local_preflight(
             files,

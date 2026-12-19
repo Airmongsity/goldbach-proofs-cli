@@ -19,11 +19,9 @@ import secrets
 import struct
 import subprocess
 import sys
-import tarfile
 import urllib.error
 import urllib.parse
 import urllib.request
-import zipfile
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import Any
@@ -33,10 +31,9 @@ from .direct_submission import register_direct
 from .http_auth import NoRedirect, _desk_response, desk, ensure_contributor_pass
 from .lean_guard import check_source_guards, space_modulo, upload_private_bytes
 
-MAX_FILE_BYTES = 128 * 1024
-MAX_BUNDLE_BYTES = 16 * 1024 * 1024
-MAX_BUNDLE_FILES = 128
-MAX_SUBDIR_DEPTH = 3
+from .proof_files import (
+    MAX_BUNDLE_BYTES, MAX_BUNDLE_FILES, MAX_FILE_BYTES, MAX_SUBDIR_DEPTH, policy_limit, read_proof_source,
+)
 
 ENTRY_PATH_RE = re.compile(r"^lean/Conjectures/[A-Z][A-Za-z0-9]*/[A-Z][A-Za-z0-9]*\.lean$")
 BUNDLE_PATH_RE = re.compile(r"^lean/Conjectures/[A-Z][A-Za-z0-9]*/[A-Z][A-Za-z0-9]*(?:/[A-Z][A-Za-z0-9]*)*\.lean$")
@@ -73,66 +70,6 @@ def _http_json(
         raise SystemExit(f"HTTP {err.code} from {method} {url}: {detail}") from None
 
 
-def read_proof_source(path: Path, *, explicit_entry: str | None = None) -> dict[str, bytes]:
-    """Read a .tar.gz / .tgz / .zip archive, a directory, or a single .lean file into sorted {relpath: bytes}."""
-    if not path.exists():
-        raise SystemExit(f"Source path does not exist: {path}")
-    files: dict[str, bytes] = {}
-    if path.is_dir():
-        root = path.resolve()
-        for item in sorted(path.rglob("*.lean")):
-            if item.is_symlink() or not item.resolve().is_relative_to(root):
-                raise SystemExit(f"Symlink or path outside source directory: {item}")
-            if item.is_file():
-                rel = item.relative_to(path).as_posix()
-                files[rel] = item.read_bytes()
-        if not files:
-            raise SystemExit(f"No .lean files found under directory: {path}")
-        return dict(sorted(files.items()))
-
-    name = path.name.lower()
-    if name.endswith(".lean"):
-        if explicit_entry:
-            rel = explicit_entry
-        else:
-            rel = None
-            for candidate in (path.as_posix(), path.resolve().as_posix()):
-                marker = "lean/Conjectures/"
-                pos = candidate.find(marker)
-                if pos != -1:
-                    rel = candidate[pos:]
-                    break
-            if not rel:
-                raise SystemExit(
-                    f"Could not infer bundle path under lean/Conjectures/ from {path}; "
-                    "pass --entry-file lean/Conjectures/<Problem>/<Entry>.lean"
-                )
-        return {rel: path.read_bytes()}
-    if name.endswith(".zip"):
-        with zipfile.ZipFile(path, "r") as zf:
-            for info in zf.infolist():
-                if info.is_dir():
-                    continue
-                rel = info.filename.replace("\\", "/").lstrip("./")
-                files[rel] = zf.read(info.filename)
-    elif name.endswith((".tar.gz", ".tgz")):
-        with tarfile.open(path, "r:gz") as tf:
-            for m in tf:
-                if m.isdir():
-                    continue
-                if not m.isfile() or m.issym() or m.islnk():
-                    raise SystemExit(f"Unsupported non-regular tar entry: {m.name!r}")
-                rel = m.name.replace("\\", "/")
-                while rel.startswith("./"):
-                    rel = rel[2:]
-                f = tf.extractfile(m)
-                assert f is not None
-                files[rel] = f.read()
-    else:
-        raise SystemExit("Source must be a .lean file, a directory, or a .tar.gz / .tgz / .zip archive")
-    return dict(sorted(files.items()))
-
-
 def detect_entry(files: dict[str, bytes], explicit_entry: str | None = None) -> str:
     """Detect or validate the entry .lean file inside the proof bundle."""
     if explicit_entry:
@@ -165,6 +102,8 @@ def validate_bundle(
 ) -> tuple[list[dict[str, Any]], str]:
     """Validate bundle structure, static Lean guards, statement match, and import DAG."""
     errors: list[str] = []
+    if entry not in files or not ENTRY_PATH_RE.fullmatch(entry):
+        errors.append(f"missing or invalid entry file: {entry}")
     if not 1 <= len(files) <= max_bundle_files:
         errors.append(f"file count {len(files)} outside 1..{max_bundle_files}")
     prefix = entry[:-5] + "/"
@@ -223,7 +162,7 @@ def validate_bundle(
             if AFTER_IMPORT_RE.search(lines[k]):
                 errors.append(f"{rel}:{k + 1}: word 'import' after import header")
 
-        errors.extend(check_source_guards(text, len(raw), label=rel, max_file_bytes=MAX_FILE_BYTES))
+        errors.extend(check_source_guards(text, len(raw), label=rel, max_file_bytes=max_file_bytes))
         if rel == entry:
             theorems = 0
             for ln in lines:
@@ -355,8 +294,11 @@ def submit_gap_archive(args: Any) -> int:
     if not gap_id:
         if kind == "refute":
             raise SystemExit("--gap ID is required for --kind refute")
-        files = read_proof_source(source, explicit_entry=args.entry_file)
-        entry = detect_entry(files, args.entry_file)
+        # v3 size limits are account-specific and arrive after target discovery.
+        names = read_proof_source(source, explicit_entry=args.entry_file, names_only=bool(args.v3_token or lookup))
+        entry = detect_entry(names, args.entry_file)
+        if not args.v3_token:
+            files = names
         module = entry.removeprefix("lean/").removesuffix(".lean").replace("/", ".")
         gap_id = infer_gap_id(module, args.problem or "goldbach")
         if not gap_id:
@@ -382,23 +324,35 @@ def submit_gap_archive(args: Any) -> int:
     if not source.exists():
         raise SystemExit(f"Source path does not exist: {source}")
     live_gap = _archive_target(gap_id, kind, problem, args.v3_token)
+    policy = {}
+    tar_snapshot = None
+    if args.v3_token:
+        _, policy = _http_json(
+            "GET", f"{SITE}/api/v1/policy", headers={"Authorization": f"Bearer {args.v3_token.strip()}"}
+        )
+        if (not args.dry_run and not submission_telemetry(args) and source.is_file()
+                and not source.is_symlink() and source.name.lower().endswith((".tar.gz", ".tgz"))):
+            # Use the very same compressed bytes for validation and transmission.
+            limit = policy_limit(policy, "max_bundle_archive_bytes", 24 * 1024 * 1024)
+            try:
+                with source.open("rb") as stream:
+                    tar_snapshot = stream.read(min(source.stat().st_size, limit) + 1)
+            except OSError as exc:
+                raise SystemExit(f"Cannot read proof source {source}: {exc}") from None
+            if len(tar_snapshot) > limit:
+                raise SystemExit(f"Compressed archive exceeds {limit} bytes.")
     explicit_entry = args.entry_file
     if files is None:
         # A standalone file may have been saved as proof.lean outside the project.
         if source.is_file() and source.suffix.lower() == ".lean" and "lean/Conjectures/" not in source.resolve().as_posix():
             explicit_entry = explicit_entry or live_gap["file"]
-        files = read_proof_source(source, explicit_entry=explicit_entry)
+        files = read_proof_source(source, explicit_entry=explicit_entry, policy=policy, tar_bytes=tar_snapshot)
     entry = detect_entry(files, explicit_entry)
     module = entry.removeprefix("lean/").removesuffix(".lean").replace("/", ".")
     if live_gap["module"] != module or live_gap["file"] != entry:
         raise SystemExit(f"{'v3' if args.v3_token else 'Desk'} {kind} target mismatch: "
                          f"expected {live_gap['module']} ({live_gap['file']}), got {module} ({entry})")
 
-    policy = {}
-    if args.v3_token:
-        _, policy = _http_json(
-            "GET", f"{SITE}/api/v1/policy", headers={"Authorization": f"Bearer {args.v3_token.strip()}"}
-        )
     manifest, source_sha256 = validate_bundle(
         files,
         entry,
@@ -406,7 +360,7 @@ def submit_gap_archive(args: Any) -> int:
         max_file_bytes=int(policy.get("max_file_bytes", MAX_FILE_BYTES)),
         max_bundle_files=int(policy.get("max_bundle_files", MAX_BUNDLE_FILES)),
         max_bundle_bytes=int(policy.get("max_bundle_bytes", MAX_BUNDLE_BYTES)),
-        max_subdir_depth=int(policy.get("max_subdir_depth", MAX_SUBDIR_DEPTH)),
+        max_subdir_depth=policy_limit(policy, "max_subdir_depth", MAX_SUBDIR_DEPTH, minimum=0),
     )
     gbdl_bytes = pack_gbdl_v2(manifest, files)
     summary: dict[str, Any] = {
@@ -482,7 +436,7 @@ def submit_gap_archive(args: Any) -> int:
             content_type = "application/json"
         else:
             url += "?" + urllib.parse.urlencode(metadata)
-            payload = source.read_bytes() if (source.is_file() and source.name.lower().endswith((".tar.gz", ".tgz"))) else gbdl_bytes
+            payload = tar_snapshot if tar_snapshot is not None else gbdl_bytes
             content_type = "application/gzip"
         req = urllib.request.Request(
             url,
