@@ -1587,7 +1587,7 @@ def main(argv: list[str] | None = None, *, prog: str = "gb") -> None:
         print(str(exc), file=sys.stderr)
         if exc.details:
             print(json.dumps(exc.details, indent=2, ensure_ascii=False), file=sys.stderr)
-        raise SystemExit(1)
+        raise SystemExit(1) from None
     except (OSError, http.client.HTTPException) as exc:
         raise SystemExit(f"Could not complete {args.cmd}: {exc}") from None
 

@@ -17,7 +17,7 @@ import os
 import subprocess
 import sys
 import time
-from typing import Callable
+from collections.abc import Callable
 
 from . import config
 from .config import _RETRYABLE_STATUS, infer_problem_for_gap, save, user_display_report_store_path

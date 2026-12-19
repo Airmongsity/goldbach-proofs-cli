@@ -437,7 +437,7 @@ def submit_private(
                     desk("release", {"reason": "superseded"}, token, problem=problem)
                     state.pop("pending_token", None)
                     save(path, state)
-                    raise SystemExit("The published lemma changed. Start again from the current default branch.")
+                    raise SystemExit("The published lemma changed. Start again from the current default branch.") from None
                 state.pop("pending_token", None)
                 state.pop("cancelled", None)
                 state["token"] = token
@@ -642,7 +642,7 @@ def submit(path, state, number, agent=None):
             desk("release", {"reason": "superseded"}, token, problem=problem)
             state.pop("pending_token", None)
             save(path, state)
-            raise SystemExit("The published lemma changed. Start again from the current default branch.")
+            raise SystemExit("The published lemma changed. Start again from the current default branch.") from None
         state.pop("pending_token", None)
         state["token"] = token
         save(path, state)

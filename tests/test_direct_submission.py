@@ -62,8 +62,8 @@ class DirectSubmissionTests(unittest.TestCase):
                     submissions.poll_status(self.read())
                 self.assertEqual(status.call_args.args[2], self.original["token"])
 
-                def recover(action, body, token, **kwargs):
-                    self.assertEqual(token, pending["token"])
+                def recover(action, body, token, expected=pending["token"], **kwargs):
+                    self.assertEqual(token, expected)
                     return {"submission_id": "new", "already_received": True}
 
                 self.submit(recover, **options)

@@ -467,7 +467,7 @@ class ArchiveSubmitTests(unittest.TestCase):
                 argv = ["goldbach_cli.py", "submit", "--model", "DEMO", "--harness", "codex",
                         "--harness-version", "V1", "--force-model"] + ([] if private else ["7"])
 
-                def run(extra):
+                def run(extra, argv=argv):
                     with patch("sys.argv", argv + extra):
                         entrypoint.main()
 
@@ -476,7 +476,7 @@ class ArchiveSubmitTests(unittest.TestCase):
                     patch.object(entrypoint, "command", return_value=tmp),
                     patch.object(submissions, "current_branch", return_value="proof"),
                     patch.object(submissions, "authenticated_login", return_value="alice"),
-                    patch.object(submissions, "command", side_effect=lambda *args: {
+                    patch.object(submissions, "command", side_effect=lambda *args, pr=pr: {
                         "status": "", "rev-parse": tmp if args[-1] == "--show-toplevel" else head,
                         "api": json.dumps(pr),
                     }[args[1]]),

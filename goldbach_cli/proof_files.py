@@ -8,7 +8,8 @@ import tarfile
 import zipfile
 import zlib
 from pathlib import Path
-from typing import BinaryIO, Callable
+from typing import BinaryIO
+from collections.abc import Callable
 
 
 MAX_FILE_BYTES = 128 * 1024
@@ -145,7 +146,7 @@ def read_proof_source(
                     mode = info.external_attr >> 16
                     if stat.S_IFMT(mode) and not stat.S_ISREG(mode):
                         raise SystemExit(f"Unsupported non-regular zip entry: {info.filename!r}")
-                    add(info.filename, info.file_size, lambda: archive.open(info))
+                    add(info.filename, info.file_size, lambda member=info: archive.open(member))
         elif name.endswith((".tar.gz", ".tgz")):
             with tarfile.open(name=path, fileobj=io.BytesIO(tar_bytes) if tar_bytes is not None else None,
                               mode="r:gz") as archive:
@@ -154,7 +155,7 @@ def read_proof_source(
                         continue
                     if not info.isfile() or info.issparse():
                         raise SystemExit(f"Unsupported non-regular tar entry: {info.name!r}")
-                    add(info.name, info.size, lambda: archive.extractfile(info))
+                    add(info.name, info.size, lambda member=info: archive.extractfile(member))
         else:
             raise SystemExit("Source must be a .lean file, a directory, or a .tar.gz / .tgz / .zip archive")
     except (OSError, EOFError, RuntimeError, ValueError, tarfile.TarError, zipfile.BadZipFile, zlib.error) as exc:

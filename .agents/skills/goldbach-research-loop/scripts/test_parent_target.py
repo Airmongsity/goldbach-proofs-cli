@@ -41,12 +41,12 @@ class ParentTests(unittest.TestCase):
         self.assertEqual(self.state(dict(self.live, status="closed")), "PARENT_CLOSED")
 
     def test_drift_is_never_an_open_parent(self):
-        for patch in (dict(challenge_only=False), dict(role="lemma"), dict(visibility="reserve"),
+        for delta in (dict(challenge_only=False), dict(role="lemma"), dict(visibility="reserve"),
                       dict(route_id="wrong"), dict(depends_on=["L-d-3"]), dict(statement="Q"),
                       dict(statement_sha256="0" * 64), dict(desk="other"), dict(status="unknown")):
-            with self.subTest(patch=patch):
+            with self.subTest(patch=delta):
                 with self.assertRaises(ValueError):
-                    self.state(dict(self.live, **patch))
+                    self.state(dict(self.live, **delta))
 
 
     def test_watch_uses_complete_desk_and_pinned_task(self):
@@ -101,7 +101,8 @@ class ParentTests(unittest.TestCase):
                 ("task?", dict(self.live, challenge_only=False))]:
             with self.subTest(fragment=fragment), self.assertRaises(ValueError):
                 parent_target.verify_entry(self.target, "https://example.org",
-                                           lambda path: invalid if fragment in path else self.fixture(path),
+                                           lambda path, invalid=invalid, key=fragment:
+                                               invalid if key in path else self.fixture(path),
                                            [self.live])
         for rows in ([], [self.live] * 2, [dict(self.live, challenge_only=False)],
                      [dict(self.live, desk="other")], [dict(self.live, status="closed")]):
