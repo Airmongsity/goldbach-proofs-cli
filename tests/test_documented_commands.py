@@ -16,7 +16,7 @@ from goldbach_cli import entrypoint
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / ".agents" / "skills"
-GUIDES = [ROOT / "README.md", ROOT / "README.zh-CN.md", *SKILLS.glob("*/SKILL.md")]
+GUIDES = [ROOT / "README.md", ROOT / "README.zh-CN.md", *SKILLS.glob("*/SKILL.md"), *ROOT.glob("docs/*.md")]
 
 
 class Parsed(Exception):

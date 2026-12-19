@@ -1,6 +1,6 @@
 # Goldbach Proofs CLI 中文指南
 
-[English](README.md) · [研究平台](https://www.goldbach.tech/) · [证明仓库](https://github.com/CGandGameEngineLearner/goldbach-proofs) · [问题与修复记录](docs/cli-skill-audit.zh.md)
+[English](README.md) · [研究平台](https://www.goldbach.tech/) · [证明仓库](https://github.com/CGandGameEngineLearner/goldbach-proofs) · [2.12.0 升级说明](docs/release-2.12.0.md)
 
 第一次使用，先运行 `doctor`，再按手头的材料选择入口。**已有题号可以直接取模板，已有证明文件可以直接预检。** 新建研究台、认领任务和提交证明是三件独立的事。
 
@@ -22,7 +22,15 @@ goldbach-cli --version
 goldbach-cli doctor
 ```
 
-有本地 wheel 时可直接安装该文件。开发版功能以当前安装包的 `--help` 为准。没有安装时，把下面示例的 `goldbach-cli` 换成 `python` 加上实际的 `goldbach_cli.py` 绝对路径。Windows 路径含空格时用双引号包住脚本路径。
+也可以从 [v2.12.0 发布页](https://github.com/Goldbach-Proofs/goldbach-proofs-cli/releases/tag/v2.12.0) 下载 wheel 和 `SHA256SUMS.txt`。核对摘要后，在下载目录用目标 Python 环境离线安装或升级。
+
+```shell
+python -m pip install --no-index --no-deps --upgrade ./goldbach_proofs_cli-2.12.0-py3-none-any.whl
+goldbach-cli --version
+goldbach-cli doctor
+```
+
+仅使用源码时，把下面示例的 `goldbach-cli` 换成 `python` 加上实际的 `goldbach_cli.py` 绝对路径。Windows 路径含空格时用双引号包住脚本路径。
 
 | 命令 | 用途 | 工作目录 |
 | --- | --- | --- |

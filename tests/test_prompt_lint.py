@@ -23,9 +23,11 @@ def _find_broken_links(
         rel_path, anchor = (raw_target.split("#", 1) + [""])[:2]
         resolved = md_file if not rel_path else (md_file.parent / rel_path).resolve()
         # Installed skills must also be self-contained outside a CLI checkout.
-        skill_root = SKILLS_ROOT / md_file.relative_to(SKILLS_ROOT).parts[0]
-        if not resolved.is_relative_to(skill_root):
-            errors.append(f"Link outside the installed skill {raw_target!r} in {source_rel}")
+        boundary = REPO_ROOT
+        if md_file.is_relative_to(SKILLS_ROOT):
+            boundary = SKILLS_ROOT / md_file.relative_to(SKILLS_ROOT).parts[0]
+        if not resolved.is_relative_to(boundary):
+            errors.append(f"Link outside {boundary.name} {raw_target!r} in {source_rel}")
             continue
         if not resolved.exists():
             errors.append(f"Broken relative link {raw_target!r} in {source_rel}")
@@ -102,7 +104,8 @@ class PromptLintTests(unittest.TestCase):
     def test_skill_markdown_relative_links_and_anchors_exist(self) -> None:
         slug_cache: dict[Path, set[str]] = {}
         errors: list[str] = []
-        for md_file in sorted(SKILLS_ROOT.rglob("*.md")):
+        guides = [*SKILLS_ROOT.rglob("*.md"), *REPO_ROOT.glob("README*.md"), *REPO_ROOT.glob("docs/*.md")]
+        for md_file in sorted(guides):
             errors.extend(_find_broken_links(md_file, md_file.read_text(encoding="utf-8"), slug_cache))
         self.assertEqual(errors, [], "\n".join(errors))
 
