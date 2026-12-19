@@ -81,7 +81,8 @@ def call(method, path, body=None, dry_run=False, retries=4, tok=None):
                         return -1, raw
                 return r.status, raw
         except urllib.error.HTTPError as e:
-            payload = read_text(e)
+            with e:
+                payload = read_text(e)
             if e.code in (429, 502, 503, 504):
                 pause = desk_auth.retry_delay(e.headers, delay)
                 if method == "GET" and attempt + 1 < retries:

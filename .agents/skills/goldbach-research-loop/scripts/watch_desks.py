@@ -44,7 +44,8 @@ def http_get_json(base_url: str, path: str, retries: int = 5) -> tuple[int, dict
                 raw = read_text(resp)
                 return resp.status, json.loads(raw) if raw.strip() else {}
         except urllib.error.HTTPError as e:
-            raw = read_text(e)
+            with e:
+                raw = read_text(e)
             if e.code in (429, 502, 503, 504) and attempt + 1 < retries:
                 time.sleep(retry_delay(e.headers, delay))
                 delay *= 2

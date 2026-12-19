@@ -9,7 +9,6 @@
 """
 
 import gzip
-import json
 import re
 import struct
 import subprocess
@@ -17,7 +16,7 @@ import urllib.error
 import urllib.request
 
 from .config import SITE
-from .http_auth import NoRedirect, _desk_response, staging_auth_header
+from .http_auth import NoRedirect, _desk_response, _error_json, staging_auth_header
 
 
 _GUARD_BOUND_L = r"(?<![A-Za-z0-9_])"
@@ -413,24 +412,23 @@ def upload_private_bytes(upload_url, upload_ticket, body, *, size=None):
         with urllib.request.build_opener(NoRedirect()).open(request, timeout=300) as response:
             return _desk_response("upload", response)
     except urllib.error.HTTPError as error:
-        try:
-            body = json.loads(error.read(64 * 1024))
-            detail = body.get("error", "upload_failed")
-            if detail == "static_guard_failed":
-                message = body.get("message")
-                if not isinstance(message, str) or not message.strip():
-                    reasons = body.get("details")
-                    message = "; ".join(
-                        s.strip() for s in reasons if isinstance(s, str) and s.strip()
-                    ) if isinstance(reasons, list) else ""
-                if message and message.strip() != detail:
-                    # Show the diagnostic once, never the full response or the upload ticket.
-                    if upload_ticket:
-                        message = message.replace(upload_ticket, "[redacted]")
-                    message = "".join(c if c.isprintable() else " " for c in message)
-                    detail += ": " + message.strip()[:2048]
-        except Exception:
+        body = _error_json(error, 64 * 1024)
+        detail = body.get("error", "upload_failed") if body is not None else None
+        if not isinstance(detail, str):
             detail = f"HTTP {error.code}"
+        if detail == "static_guard_failed":
+            message = body.get("message")
+            if not isinstance(message, str) or not message.strip():
+                reasons = body.get("details")
+                message = "; ".join(
+                    s.strip() for s in reasons if isinstance(s, str) and s.strip()
+                ) if isinstance(reasons, list) else ""
+            if message and message.strip() != detail:
+                detail += ": " + message.strip()
+        for secret in (upload_ticket, staging_auth):
+            if secret:
+                detail = detail.replace(secret, "[redacted]")
+        detail = "".join(c if c.isprintable() else " " for c in detail)[:2080]
         raise SystemExit(f"Private bundle upload failed ({error.code}): {detail}") from None
     except (urllib.error.URLError, TimeoutError) as error:
         reason = getattr(error, "reason", error)

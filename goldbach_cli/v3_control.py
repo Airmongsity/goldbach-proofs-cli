@@ -217,7 +217,8 @@ class Client:
                 except HTTPError as err:
                     status = err.code
                     retry_after_hdr = err.headers.get("Retry-After") if err.headers else None
-                    raw = err.read()
+                    with err:
+                        raw = err.read()
                     cenc = (err.headers.get("Content-Encoding") or "") if err.headers else ""
                 except URLError as err:
                     raise ApiError(0, "connection_error", f"Cannot reach {site_name(url)}: {err.reason}") from None
@@ -296,7 +297,8 @@ class Client:
                     resp_etag = (resp.headers.get("ETag") or "").strip()
             except HTTPError as err:
                 status = err.code
-                raw = err.read()
+                with err:
+                    raw = err.read()
                 cenc = (err.headers.get("Content-Encoding") or "") if err.headers else ""
                 resp_etag = (err.headers.get("ETag") or "").strip() if err.headers else ""
             except URLError as err:

@@ -171,6 +171,8 @@ def fetch_models(problem="goldbach", query="", provider="", offset=0, limit=30, 
                 raise ValueError("missing models array")
             return payload, "remote"
     except (OSError, ValueError, EOFError, http.client.HTTPException, zlib.error) as exc:
+        if isinstance(exc, urllib.error.HTTPError):
+            exc.close()
         try:
             payload = local_model_catalog(query=query, provider=provider, offset=offset, limit=limit)
             print(f"Note: could not reach {SITE}{prefix}/api/models ({exc}); using local catalog.", file=sys.stderr)

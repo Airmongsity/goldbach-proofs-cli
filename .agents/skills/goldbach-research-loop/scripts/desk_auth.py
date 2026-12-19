@@ -108,7 +108,8 @@ def _req(method, path, tok, body=None, timeout=90):
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, r.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
-        return e.code, e.read().decode("utf-8", "replace")
+        with e:
+            return e.code, e.read().decode("utf-8", "replace")
     except Exception as e:            # noqa: BLE001
         return -1, repr(e)
 

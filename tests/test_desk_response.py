@@ -109,6 +109,21 @@ class DeskResponseTests(unittest.TestCase):
             sleep.assert_called_once_with(7)
             self.assertEqual(build.return_value.open.call_count, 2)
 
+    def test_refusal_hints_hide_request_credentials_and_close_the_body(self):
+        raw = b'{"error":"no_access","message":"demo-pass demo-lease demo-secret demo-stage"}'
+        refused = urllib.error.HTTPError(
+            "https://example.invalid/", 403, "Forbidden", {"Content-Encoding": "gzip"}, io.BytesIO(gzip.compress(raw))
+        )
+        with patch("urllib.request.build_opener") as build, patch.object(
+            http_auth, "staging_auth_header", return_value="demo-stage"
+        ):
+            build.return_value.open.side_effect = refused
+            with self.assertRaises(http_auth.DeskRefusal) as caught:
+                http_auth.desk("claim", {"token": "demo-lease"}, token="demo-secret", auth_pass="demo-pass")
+        self.assertTrue(refused.closed)
+        self.assertNotIn("demo-", str(caught.exception))
+        self.assertEqual(str(caught.exception).count("[hidden]"), 4)
+
     def test_real_refusal_keeps_its_status_and_reason(self):
         with patch("urllib.request.build_opener") as build:
             build.return_value.open.side_effect = urllib.error.HTTPError(

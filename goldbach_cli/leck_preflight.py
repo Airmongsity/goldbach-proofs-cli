@@ -146,6 +146,7 @@ def _download_bytes(url: str, *, timeout: int = 120) -> bytes:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.read()
     except urllib.error.HTTPError as err:
+        err.close()
         raise SystemExit(f"Failed to download {url}: HTTP {err.code} {err.reason}") from None
     except urllib.error.URLError as err:
         raise SystemExit(f"Failed to download {url}: {err.reason}") from None
@@ -160,6 +161,7 @@ def _download_file(url: str, dst: Path, *, timeout: int = 300) -> None:
         with urllib.request.urlopen(req, timeout=timeout) as resp, dst.open("wb") as out:
             shutil.copyfileobj(resp, out, length=256 * 1024)
     except urllib.error.HTTPError as err:
+        err.close()
         raise SystemExit(f"Failed to download {url}: HTTP {err.code} {err.reason}") from None
     except urllib.error.URLError as err:
         raise SystemExit(f"Failed to download {url}: {err.reason}") from None

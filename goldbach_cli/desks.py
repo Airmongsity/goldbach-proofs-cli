@@ -320,7 +320,8 @@ def _http_probe(client: Client, path: str, *, timeout: float = 20.0) -> tuple[in
                 raw = _gzip.decompress(raw)
             return resp.status, (resp.headers.get("Content-Type") or ""), raw
     except HTTPError as exc:
-        raw = exc.read()
+        with exc:
+            raw = exc.read()
         if raw and exc.headers and (exc.headers.get("Content-Encoding") or "").strip().lower() == "gzip":
             try:
                 raw = _gzip.decompress(raw)

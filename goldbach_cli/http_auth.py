@@ -120,6 +120,16 @@ def _read_decoded(response, limit=None):
     return raw
 
 
+def _error_json(error, limit=8192):
+    """Consume and close refused requests even on proxy pages and broken gzip."""
+    with error:
+        try:
+            value = json.loads(_read_decoded(error, limit))
+        except (ValueError, EOFError, OSError, http.client.HTTPException, zlib.error, RecursionError):
+            return None
+        return value if isinstance(value, dict) else None
+
+
 def _desk_response(action, response):
     """Parse a successful Desk RPC without echoing an unexpected response body."""
     try:
@@ -192,23 +202,14 @@ def desk(action, data, token=None, *, problem="goldbach", auth_pass=None):
         except urllib.error.HTTPError as error:
             retry_after = _parse_retry_after(error.headers, min(4.0, float(attempt + 1))) if error.code == 429 else None
             if attempt + 1 < attempts and error.code in retry_codes:
-                try:
-                    error.close()
-                except Exception:
-                    pass
+                error.close()
                 delay = retry_after if retry_after is not None else min(4, attempt + 1)
                 time.sleep(delay)
                 continue
-            try:
-                body = json.loads(_read_decoded(error, 8192))
-                message = body.get("error", "request refused") if isinstance(body, dict) else "request refused"
-            except (ValueError, AttributeError):
-                body = {}
+            body = _error_json(error) or {}
+            message = body.get("error")
+            if not isinstance(message, str):
                 message = "request refused"
-            if token:
-                message = str(message).replace(token, "[hidden]")
-            if isinstance(data.get("token"), str):
-                message = str(message).replace(data["token"], "[hidden]")
             hint = ""
             if message == "already_reporting":
                 hint = f"reporting {body.get('gap')} on {body.get('desk')}; use report GAP --replace {body.get('lease_id')} to switch"
@@ -225,6 +226,10 @@ def desk(action, data, token=None, *, problem="goldbach", auth_pass=None):
                     hint = detail_msg
                 elif error.code == 409 and message == "task_closed":
                     hint = _task_closed_hint(body)
+            for secret in (token, data.get("token"), auth_pass, staging_auth):
+                if isinstance(secret, str) and secret:
+                    message = message.replace(secret, "[hidden]")
+                    hint = hint.replace(secret, "[hidden]")
             raise DeskRefusal(
                 action,
                 error.code,
@@ -262,16 +267,14 @@ def post_control_plane_hard_flag(task_id, payload, *, auth_pass=None, bearer_tok
     )
     try:
         with urllib.request.build_opener(NoRedirect()).open(req, timeout=30) as response:
-            return json.loads(_read_decoded(response))
+            return _desk_response("flag-hard", response)
     except urllib.error.HTTPError as error:
-        try:
-            body = json.loads(_read_decoded(error, 8192))
-            code = body.get("error", "request refused") if isinstance(body, dict) else "request refused"
-            msg = body.get("message", "") if isinstance(body, dict) else ""
-        except (ValueError, AttributeError):
-            body = {}
-            code = "request refused"
-            msg = ""
+        body = _error_json(error) or {}
+        code = str(body.get("error") or "request refused")
+        msg = str(body.get("message") or "")
+        for secret in (auth_pass, bearer_token, staging_auth):
+            if secret:
+                code, msg = code.replace(secret, "[hidden]"), msg.replace(secret, "[hidden]")
         raise DeskRefusal("flag-hard", error.code, code, hint=msg, details=body if isinstance(body, dict) else {}) from None
     except (urllib.error.URLError, TimeoutError) as error:
         reason = getattr(error, "reason", error)
@@ -294,12 +297,10 @@ def load_public_json(opener, url, *, attempts=3):
         except urllib.error.HTTPError as error:
             if attempt + 1 < attempts and error.code in {429, 502, 503, 504}:
                 delay = _parse_retry_after(error.headers, float(2 ** attempt)) if error.code == 429 else float(min(4, attempt + 1))
-                try:
-                    error.close()
-                except Exception:
-                    pass
+                error.close()
                 time.sleep(delay)
                 continue
+            error.close()
             raise
 
 

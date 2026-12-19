@@ -1,5 +1,6 @@
 """Upload errors should say which file needs attention, without dumping the response."""
 
+import gzip
 import io
 import json
 import tempfile
@@ -12,10 +13,11 @@ from goldbach_cli import lean_guard
 
 
 class PrivateUploadErrorTests(unittest.TestCase):
-    def failure(self, payload, status=422):
+    def failure(self, payload, status=422, *, compressed=False):
         raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
         url = "https://example.invalid/upload"
-        error = urllib.error.HTTPError(url, status, "failed", {}, io.BytesIO(raw))
+        headers = {"Content-Encoding": "gzip"} if compressed else {}
+        error = urllib.error.HTTPError(url, status, "failed", headers, io.BytesIO(gzip.compress(raw) if compressed else raw))
         with tempfile.TemporaryDirectory() as tmp, patch.object(
             lean_guard.urllib.request, "build_opener"
         ) as build:
@@ -25,7 +27,12 @@ class PrivateUploadErrorTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as exc:
                 lean_guard.upload_private_bundle(url, "test-ticket", bundle)
             build.return_value.open.assert_called_once()
+        self.assertTrue(error.closed)
         return str(exc.exception)
+
+    def test_upload_decodes_compressed_refusal(self):
+        message = self.failure({"error": "static_guard_failed", "message": "Task.lean: wrong import"}, compressed=True)
+        self.assertIn("Task.lean: wrong import", message)
 
     def test_guard_message_printed_once(self):
         reason = "Example.lean: import Example.Helper is not allowed"
