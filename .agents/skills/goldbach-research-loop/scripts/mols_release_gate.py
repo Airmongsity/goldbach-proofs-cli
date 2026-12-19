@@ -254,10 +254,6 @@ def check_one(body, base, task, record, root, commit, now):
         raise ValueError("missing or conflicting desk/route/statement fields")
     if not isinstance(record, dict):
         raise ValueError("missing per-task attestation")
-    authors = record.get("authors")
-    if not isinstance(authors, list) or not authors or not all(present(a) for a in authors):
-        raise ValueError("missing authors")
-    norm = lambda name: name.strip().casefold().lstrip("@")
     if (record.get("payload_sha256") != digest(task)
             or record.get("statement_sha256") != raw_hash(task["statement"].encode("utf-8"))):
         raise ValueError("review not bound to exact task payload/frozen statement")
@@ -267,6 +263,11 @@ def check_one(body, base, task, record, root, commit, now):
         raise ValueError("missing gate attestations")
     wanted = bindings(body, base, task)
     errors = []
+    norm = lambda name: name.strip().casefold().lstrip("@")
+    authors = record.get("authors")
+    if not isinstance(authors, list) or not authors or not all(present(a) and norm(a) for a in authors):
+        errors.append("missing authors")
+        authors = []
     reviewers = set()
     for name in gate_names(task, commit):
         check = checks.get(name)
@@ -285,6 +286,8 @@ def check_one(body, base, task, record, root, commit, now):
                 raise ValueError("review timestamp is in the future")
             if name in {"independent_review", "dedupe"}:
                 reviewer = norm(check["reviewer"])
+                if not authors:
+                    raise ValueError("cannot confirm reviewer independence without authors")
                 if not reviewer or reviewer in {norm(a) for a in authors}:
                     raise ValueError("author cannot sign the non-author gate")
                 if reviewer in reviewers:

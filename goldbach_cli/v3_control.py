@@ -1436,7 +1436,7 @@ def build_parser(*, prog: str = "gb") -> argparse.ArgumentParser:
     p_dshow.add_argument("slug")
     p_dshow.set_defaults(func=cmd_desk_show)
 
-    p_dadd = dsub.add_parser("create", aliases=["launch"], help="Launch a new research desk (reuses publish token)")
+    p_dadd = dsub.add_parser("launch", aliases=["create"], help="Validate locally, preview, or launch a new research desk")
     p_dadd.add_argument("--file", help="JSON desk specification file")
     p_dadd.add_argument("--slug", default="")
     p_dadd.add_argument("--title-zh", default="")

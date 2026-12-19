@@ -13,7 +13,7 @@ description: >-
 - 已安装时用 `goldbach-cli doctor`、`goldbach-cli --help` 和相关子命令的 `--help`。`doctor` 只检查本机，显示的凭据存在性不代表服务器已认可。
 - 源码方式需要 Python 3.10+。在 CLI 仓库运行 `python goldbach_cli.py --help`。到别处工作时，把示例中的 `goldbach-cli` 换为 `python` 加已确认的脚本绝对路径，路径有空格要加引号。`python -m goldbach_cli` 需要该包在当前解释器可见。`gb` 仅等价于 `goldbach-cli v3`。
 - 不要把 CLI 仓库当成证明仓库。单文件和压缩包不要求 Git。Git 提交流程在 `goldbach-proofs` 根目录运行，先读项目的 `AGENTS.md`，检查工作区、分支和 `origin/main`。
-- `goldbach-cli mcp --list-tools` 离线显示实际工具和参数。`mcp` 本身是 stdio 服务，由宿主启动。没有对应工具时直接用 CLI，不要编造 MCP 证明提交工具。
+- `goldbach-cli mcp --list-tools` 离线列出工具。用 `goldbach-cli mcp --tool goldbach_list_task_exchange` 查看单个工具的输入和读写标记。`mcp` 本身是 stdio 服务，由宿主启动。没有对应工具时直接用 CLI，不要编造 MCP 证明提交工具。
 
 ## 找题和冻结目标
 

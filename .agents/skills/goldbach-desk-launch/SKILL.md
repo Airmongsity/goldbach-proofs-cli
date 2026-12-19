@@ -11,7 +11,7 @@ description: >-
 ## 工具和权限
 
 - 已安装时运行 `goldbach-cli doctor` 和 `goldbach-cli v3 desk launch --help`。源码方式把 `goldbach-cli` 换为 `python` 加实际 `goldbach_cli.py` 路径。`gb` 等价于 `goldbach-cli v3`。
-- 使用已连接的 MCP 时先列工具。也可用 `goldbach-cli mcp --list-tools` 查看输入格式。调用时使用 JSON 对象，布尔值写 `true` 或 `false`，不要用字符串。若宿主没有 MCP，下面的 CLI 可完成同一流程。
+- 使用已连接的 MCP 时先列工具。也可用 `goldbach-cli mcp --list-tools` 列出工具，用 `goldbach-cli mcp --tool goldbach_launch_desk_bundle` 查看建台参数。调用时使用 JSON 对象，布尔值写 `true` 或 `false`，不要用字符串。若宿主没有 MCP，下面的 CLI 可完成同一流程。
 - 本地校验无需授权。向服务器预检或创建需目标站点的 `publish` 或 `admin`。查看 `goldbach-cli v3 whoami` 的 `scopes` 或 MCP `goldbach_whoami` 的 `can_launch_desk`。贡献者授权只够部分读操作，不能代替发题权限。
 - 优先使用已配置的 `GB_URL` 和 `GB_TOKEN`。若用户要求保存登录，可在设置好环境变量后执行 `goldbach-cli v3 login`。不要让用户把密钥发进对话，也不要将密钥写入命令、任务文件或 MCP 配置。
 

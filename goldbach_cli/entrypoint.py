@@ -104,7 +104,7 @@ def main():
             "Start here (Python 3.10+):\n"
             "  doctor                          Inspect this setup without going online\n"
             "  skills list                     Find bundled agent instructions\n"
-            "  mcp --list-tools                Inspect MCP tool schemas without starting a server\n"
+            "  mcp --list-tools / --tool NAME  Inspect all MCP tools or one schema offline\n"
             "  auth                            Sign in as a contributor with GitHub CLI\n"
             "  tasks --compact --limit 5       Shortlist open tasks (add --problem DESK)\n"
             "  prepare ID                      Read the frozen statement and template\n"

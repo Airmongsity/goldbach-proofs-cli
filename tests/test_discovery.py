@@ -51,6 +51,15 @@ class DiscoveryTests(unittest.TestCase):
             self.assertTrue(Path(row["path"]).is_absolute())
             self.assertIn("name: " + row["name"], invoke("skills", "show", row["name"]))
 
+    def test_single_tool_schema_uses_exact_names_without_invoking_anything(self):
+        with patch.object(mcp_server, "build_mcp_client", side_effect=AssertionError):
+            for tool in mcp_server.TOOLS:
+                self.assertEqual(json.loads(invoke("mcp", "--tool", tool["name"])), tool)
+            for args in (("--tool", "exchange"), ("--list-tools", "--tool", "goldbach_get_task")):
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+                    invoke("mcp", *args)
+                self.assertEqual(exc.exception.code, 2)
+
     def test_export_preserves_references_and_refuses_to_replace_user_files(self):
         with tempfile.TemporaryDirectory(prefix="技能 test ") as tmp:
             parent = Path(tmp) / ".agents" / "skills"

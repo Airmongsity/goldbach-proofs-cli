@@ -315,6 +315,14 @@ class Example(unittest.TestCase):
             gates = review["tasks"][tasks[1]["id"]]["gates"]
             self.assertEqual(gates["track_b_routing"]["routing"]["ordinary_claim_excluded"], "UNKNOWN")
             self.assertEqual(gates["preview"]["request_sha256"], gate.digest(body))
+            empty = Path(tmp) / "review.json"
+            empty.write_text(json.dumps(review), encoding="utf-8")
+            pending = gate.issues(body, publisher.PRODUCTION, False, empty, all_desks=True)
+            for task in tasks:
+                errors = pending[task["id"]]
+                self.assertIn("missing authors", errors)
+                self.assertEqual({e.split(":", 1)[0] for e in errors[1:]}, set(gate.gate_names(task, False)))
+            self.assertIn("desk_api.py routing --desk five-flow", " ".join(pending[tasks[1]["id"]]))
             with patch.dict(os.environ, {"GOLDBACH_RELEASE_REVIEW": ""}):
                 with self.assertRaisesRegex(ValueError, "Release blocked"):
                     gate.enforce(body, publisher.PRODUCTION, False)

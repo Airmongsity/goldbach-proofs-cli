@@ -1330,10 +1330,14 @@ def main(argv: list[str] | None = None, *, prog: str = "goldbach-mcp") -> None:
     parser.add_argument("--token", help="Bearer API token (or GB_TOKEN)")
     parser.add_argument("--contributor-pass", help="CLI contributor pass X-Goldbach-Auth (or GOLDBACH_AUTH_PASS / cached auth)")
     parser.add_argument("--unix-socket", help="Optional Unix domain socket path on server host")
-    parser.add_argument("--list-tools", action="store_true", help="print tool names, descriptions and input schemas as JSON and exit")
+    inspect = parser.add_mutually_exclusive_group()
+    inspect.add_argument("--list-tools", action="store_true", help="print all MCP tools as JSON and exit")
+    inspect.add_argument("--tool", metavar="NAME", choices=sorted(_TOOL_SCHEMAS),
+                         help="print one tool's description, input schema and annotations without calling it")
     args = parser.parse_args(argv)
-    if args.list_tools:
-        print(json.dumps({"tools": TOOLS}, ensure_ascii=False, indent=2))
+    if args.list_tools or args.tool:
+        data = next(t for t in TOOLS if t["name"] == args.tool) if args.tool else {"tools": TOOLS}
+        print(json.dumps(data, ensure_ascii=False, indent=2))
         return
     client = build_mcp_client(
         url=args.url,
