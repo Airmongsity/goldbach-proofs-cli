@@ -17,7 +17,7 @@ import urllib.error
 import urllib.request
 
 from .config import SITE
-from .http_auth import NoRedirect, staging_auth_header
+from .http_auth import NoRedirect, _desk_response, staging_auth_header
 
 
 _GUARD_BOUND_L = r"(?<![A-Za-z0-9_])"
@@ -378,7 +378,13 @@ def write_bundle_gzip(dest_gz, lean_bytes, *, files=(), sources=None):
 
 
 def upload_private_bundle(upload_url, upload_ticket, bundle_gz_path):
-    total_size = bundle_gz_path.stat().st_size
+    with bundle_gz_path.open("rb") as body:
+        return upload_private_bytes(upload_url, upload_ticket, body, size=bundle_gz_path.stat().st_size)
+
+
+def upload_private_bytes(upload_url, upload_ticket, body, *, size=None):
+    """Use identical transport, redaction and error handling for Git and path uploads."""
+    total_size = len(body) if size is None else size
     if total_size > 128 * 1024 * 1024:
         raise SystemExit(
             f"Compressed submission bundle ({total_size / (1024 * 1024):.1f} MiB) exceeds the 128 MiB upload limit."
@@ -391,39 +397,38 @@ def upload_private_bundle(upload_url, upload_ticket, bundle_gz_path):
     staging_auth = staging_auth_header()
     if staging_auth and isinstance(upload_url, str) and upload_url.startswith(SITE + "/"):
         headers["X-Goldbach-Staging-Auth"] = staging_auth
-    with bundle_gz_path.open("rb") as body_stream:
-        request = urllib.request.Request(
-            upload_url,
-            data=body_stream,
-            method="PUT",
-            headers=headers,
-        )
+    request = urllib.request.Request(
+        upload_url,
+        data=body,
+        method="PUT",
+        headers=headers,
+    )
+    try:
+        with urllib.request.build_opener(NoRedirect()).open(request, timeout=300) as response:
+            return _desk_response("upload", response)
+    except urllib.error.HTTPError as error:
         try:
-            with urllib.request.build_opener(NoRedirect()).open(request, timeout=300) as response:
-                return json.loads(response.read())
-        except urllib.error.HTTPError as error:
-            try:
-                body = json.loads(error.read(64 * 1024))
-                detail = body.get("error", "upload_failed")
-                if detail == "static_guard_failed":
-                    message = body.get("message")
-                    if not isinstance(message, str) or not message.strip():
-                        reasons = body.get("details")
-                        message = "; ".join(
-                            s.strip() for s in reasons if isinstance(s, str) and s.strip()
-                        ) if isinstance(reasons, list) else ""
-                    if message and message.strip() != detail:
-                        # Show the diagnostic once, never the full response or the upload ticket.
-                        if upload_ticket:
-                            message = message.replace(upload_ticket, "[redacted]")
-                        message = "".join(c if c.isprintable() else " " for c in message)
-                        detail += ": " + message.strip()[:2048]
-            except Exception:
-                detail = f"HTTP {error.code}"
-            raise SystemExit(f"Private bundle upload failed ({error.code}): {detail}") from None
-        except (urllib.error.URLError, TimeoutError) as error:
-            reason = getattr(error, "reason", error)
-            raise SystemExit(f"Could not upload proof bundle to verification server: {reason}") from None
+            body = json.loads(error.read(64 * 1024))
+            detail = body.get("error", "upload_failed")
+            if detail == "static_guard_failed":
+                message = body.get("message")
+                if not isinstance(message, str) or not message.strip():
+                    reasons = body.get("details")
+                    message = "; ".join(
+                        s.strip() for s in reasons if isinstance(s, str) and s.strip()
+                    ) if isinstance(reasons, list) else ""
+                if message and message.strip() != detail:
+                    # Show the diagnostic once, never the full response or the upload ticket.
+                    if upload_ticket:
+                        message = message.replace(upload_ticket, "[redacted]")
+                    message = "".join(c if c.isprintable() else " " for c in message)
+                    detail += ": " + message.strip()[:2048]
+        except Exception:
+            detail = f"HTTP {error.code}"
+        raise SystemExit(f"Private bundle upload failed ({error.code}): {detail}") from None
+    except (urllib.error.URLError, TimeoutError) as error:
+        reason = getattr(error, "reason", error)
+        raise SystemExit(f"Could not upload proof bundle to verification server: {reason}") from None
 
 
 def install_pre_push_hook(git_dir):

@@ -261,7 +261,10 @@ class LeckPreflightTests(unittest.TestCase):
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(src_bytes)
 
-            live_resp = (200, {"gap": {"statement": "True", "claims_closed": 12}})
+            live_resp = {"kind": "prove", "gap": {
+                "id": "L-goldbach-cut-43eedbd602c52072bc2f63c4", "statement": "True",
+                "module": "Conjectures.Cuts.Task43eedbd602c52072bc2f63c4", "file": entry,
+            }}
             fake_leck_out = {
                 "ok": True,
                 "verdict": "ACCEPTED",
@@ -276,7 +279,7 @@ class LeckPreflightTests(unittest.TestCase):
             }
             buf = io.StringIO()
             with (
-                patch("goldbach_cli.archive_submit._http_json", return_value=live_resp),
+                patch("goldbach_cli.archive_submit.desk", return_value=live_resp),
                 patch.object(leck_preflight, "run_leck_preflight", return_value=fake_leck_out) as mock_run,
                 patch("sys.argv", [
                     "goldbach_cli.py",

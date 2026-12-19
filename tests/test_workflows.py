@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from goldbach_cli import catalogue, entrypoint, heartbeat, v3_control
+from goldbach_cli import archive_submit, catalogue, entrypoint, heartbeat, http_auth, leck_preflight, v3_control
 
 
 @contextlib.contextmanager
@@ -220,3 +220,91 @@ class PrepareCommands(unittest.TestCase):
                 result = json.loads(invoke("submit", "--gap", GAP["id"], "--dry-run"))
             self.assertEqual(result["preflight"], "PASS")
             self.assertFalse(list(Path(".git").glob("goldbach-direct-*")))
+
+
+class PathSubmissionCommands(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.proof = Path(tmp.name) / "my proof.lean"
+        self.proof.write_bytes(b"import Mathlib\ntheorem Conjectures.Erdos.Demo : True := trivial\n")
+        self.args = ["submit", str(self.proof), "--gap", GAP["id"], "--problem", "erdos"]
+
+    def test_closed_or_unavailable_target_never_passes_or_uploads(self):
+        for error in [http_auth.DeskRefusal("prepare-task", 409, "task_closed"), SystemExit("network")]:
+            for kind in ("prove", "refute"):
+                with (
+                    self.subTest(kind=kind, error=error),
+                    patch.object(archive_submit, "desk", side_effect=error) as req,
+                    patch.object(archive_submit, "ensure_contributor_pass") as auth,
+                    self.assertRaises(SystemExit) as failure,
+                ):
+                    invoke(*self.args, "--dry-run", "--kind", kind)
+                self.assertIs(failure.exception, error)
+                req.assert_called_once_with("prepare-task", {"gap": GAP["id"], "kind": kind}, problem="erdos")
+                auth.assert_not_called()
+
+    def test_only_one_frozen_target_for_path_and_no_receipt_for_preview(self):
+        with patch.object(archive_submit, "desk", return_value={"gap": GAP, "kind": "prove"}) as req:
+            out = json.loads(invoke(*self.args, "--dry-run"))
+        self.assertTrue(out["statement_matched"])
+        self.assertEqual(out["entry_file"], GAP["file"])
+        self.assertEqual(req.call_count, 1)
+        self.assertFalse(list(self.proof.parent.glob(".submit-state-*")))
+
+    def test_wrong_frozen_statement_id_or_module_does_not_pass(self):
+        for delta in ({"statement": "False"}, {"id": "L-erdos-other"}, {"module": "Conjectures.Erdos.Other"},
+                      {"statement": ""}, {"claims_closed": True}):
+            with (
+                self.subTest(delta=delta),
+                patch.object(archive_submit, "desk", return_value={"gap": {**GAP, **delta}}),
+                self.assertRaises(SystemExit),
+            ):
+                invoke(*self.args, "--dry-run")
+
+    def test_v3_refutation_uses_its_own_target_and_policy(self):
+        module = "Conjectures.Cuts.Refute" + "a" * 24
+        entry = "lean/" + module.replace(".", "/") + ".lean"
+        self.proof.write_bytes(f"theorem {module} : ¬ (False) := by simp\n".encode())
+        response = {"task": {**GAP, "desk": "erdos"}, "target_file": entry, "target_module": module,
+                    "statement": "False", "kind": "refute"}
+        with (
+            patch.object(archive_submit, "_http_json", side_effect=[(200, response), (200, {})]) as http,
+            patch.object(archive_submit, "desk", side_effect=AssertionError("wrong API")),
+        ):
+            out = json.loads(invoke(*self.args, "--dry-run", "--v3-token", "test", "--kind", "refute"))
+        self.assertEqual(out["module"], module)
+        self.assertEqual(http.call_args_list[0].args, ("POST", f"{archive_submit.SITE}/api/v1/prepare"))
+        self.assertEqual(http.call_args_list[0].kwargs["body"], {"task_id": GAP["id"], "kind": "refute"})
+
+    def test_receipt_can_be_used_after_proof_removed_and_checks_desk(self):
+        with (
+            patch.object(archive_submit, "desk", side_effect=[
+                {"gap": GAP, "kind": "prove"}, {"submission_id": "demo", "already_received": True},
+            ]),
+            patch.object(archive_submit, "_resolve_handle", return_value="alice"),
+            patch.object(archive_submit, "ensure_contributor_pass", return_value="pass"),
+        ):
+            receipt = json.loads(invoke(*self.args))
+        command = receipt["status_cmd"]
+        self.assertIn("--problem erdos", command)
+        self.assertIn("--kind prove", command)
+        self.assertIn("'"+str(self.proof)+"'", command)
+        self.proof.unlink()
+        with patch.object(archive_submit, "desk", return_value={"state": "received"}) as req:
+            self.assertEqual(json.loads(invoke(*self.args, "--status"))["state"], "received")
+            self.assertEqual(req.call_args.kwargs["problem"], "erdos")
+            with self.assertRaisesRegex(SystemExit, "problem"):
+                invoke(*self.args[:-1], "goldbach", "--cancel")
+            req.assert_called_once()
+
+    def test_leck_checks_gap_by_id_for_both_kinds(self):
+        for kind in ("prove", "refute"):
+            with self.subTest(kind=kind), patch.object(
+                leck_preflight, "desk", return_value={"kind": kind, "gap": GAP}
+            ) as api:
+                self.assertEqual(leck_preflight._fetch_live_statement(GAP["id"], kind=kind, problem="erdos"), "True")
+                api.assert_called_once_with("prepare-task", {"gap": GAP["id"], "kind": kind}, problem="erdos")
+                api.return_value = {"kind": kind, "gap": {"id": GAP["id"]}}
+                with self.assertRaisesRegex(SystemExit, "frozen"):
+                    leck_preflight._fetch_live_statement(GAP["id"], kind=kind, problem="erdos")

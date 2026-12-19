@@ -153,8 +153,12 @@ class ArchiveSubmitTests(unittest.TestCase):
             buf = io.StringIO()
             with (
                 patch(
-                    "goldbach_cli.archive_submit._http_json",
-                    return_value=(200, {"gap": {"statement": stmt, "claims_closed": False}}),
+                    "goldbach_cli.archive_submit.desk",
+                    return_value={"kind": "prove", "gap": {
+                        "id": "L-goldbach-cut-43eedbd602c52072bc2f63c4", "file": entry,
+                        "module": "Conjectures.Cuts.Task43eedbd602c52072bc2f63c4",
+                        "statement": stmt, "claims_closed": False,
+                    }},
                 ),
                 patch("sys.argv", ["goldbach_cli.py", "submit-gap", str(tgz), "--dry-run"]),
                 redirect_stdout(buf),
@@ -186,7 +190,10 @@ class ArchiveSubmitTests(unittest.TestCase):
             with (
                 patch(
                     "goldbach_cli.archive_submit._http_json",
-                    side_effect=[(200, {"gap": {"statement": "True"}}), (200, policy)],
+                    side_effect=[(200, {
+                        "task": {"id": "L-goldbach-cut-43eedbd602c52072bc2f63c4", "desk": "goldbach"},
+                        "target_file": entry, "target_module": module, "statement": "True",
+                    }), (200, policy)],
                 ) as request,
                 patch("sys.argv", ["goldbach_cli.py", "submit-gap", str(tgz), "--dry-run", "--v3-token", "test-admin"]),
                 redirect_stdout(buf),
@@ -354,7 +361,7 @@ class ArchiveSubmitTests(unittest.TestCase):
         module = "Conjectures.Cuts.Task43eedbd602c52072bc2f63c4"
         entry = "lean/Conjectures/Cuts/Task43eedbd602c52072bc2f63c4.lean"
         source = f"import Mathlib\ntheorem {module} : True := trivial\n".encode()
-        gap = {"module": module, "file": entry, "statement": "True"}
+        gap = {"id": "L-goldbach-cut-43eedbd602c52072bc2f63c4", "module": module, "file": entry, "statement": "True"}
         fields = {"reasoning_effort", "token_usage", "task_time_ms"}
         cases = [
             ([], {}),
@@ -382,7 +389,9 @@ class ArchiveSubmitTests(unittest.TestCase):
 
                     with (
                         patch("sys.argv", argv + flags),
-                        patch("goldbach_cli.archive_submit._http_json", return_value=(200, {"gap": gap})),
+                        patch("goldbach_cli.archive_submit._http_json", side_effect=[
+                            (200, {"task": gap, "target_file": entry, "target_module": module}), (200, {}),
+                        ]),
                         patch("goldbach_cli.archive_submit._resolve_handle", return_value="alice"),
                         patch("goldbach_cli.archive_submit.ensure_contributor_pass", return_value="test-pass"),
                         patch("urllib.request.build_opener") as build_opener,
@@ -558,7 +567,6 @@ class ArchiveSubmitTests(unittest.TestCase):
                 raise AssertionError(f"unexpected desk action {action}")
 
             with (
-                patch("goldbach_cli.archive_submit._http_json", return_value=(200, {"gap": {"id": gap_id, "statement": stmt, "claims_closed": False}})),
                 patch("goldbach_cli.archive_submit._resolve_handle", return_value="alice"),
                 patch("goldbach_cli.archive_submit.ensure_contributor_pass", return_value="u1.1.alice.9999999999." + "0" * 64),
                 patch("goldbach_cli.archive_submit.desk", side_effect=fake_desk),

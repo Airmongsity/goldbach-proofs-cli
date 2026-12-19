@@ -31,14 +31,13 @@ import tarfile
 import tempfile
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
 from typing import Any
 
-from .config import SITE, infer_problem_for_gap
-from .http_auth import NoRedirect, desk
+from .config import infer_problem_for_gap
+from .http_auth import desk
 
 DEFAULT_LECK_VERSION = "0.5.3"
 LECK_GITHUB_REPO = "Goldbach-Proofs/leck"
@@ -516,22 +515,15 @@ def _parse_json_tail(stdout: str) -> dict[str, Any] | None:
     return None
 
 
-def _fetch_live_statement(gap_id: str, *, kind: str = "prove", problem: str = "goldbach") -> str | None:
+def _fetch_live_statement(gap_id: str, *, kind: str = "prove", problem: str = "goldbach") -> str:
     prob = infer_problem_for_gap(gap_id, problem)
-    if kind == "refute":
-        prep = desk("prepare-task", {"gap": gap_id, "kind": "refute"}, problem=prob)
-        gap = prep.get("gap") if isinstance(prep, dict) else None
-        return gap.get("statement") if isinstance(gap, dict) else None
-    prefix = "" if prob == "goldbach" else f"/problems/{prob}"
-    url = f"{SITE}{prefix}/api/desk/task?{urllib.parse.urlencode({'gap': gap_id})}"
-    req = urllib.request.Request(url, headers={"Accept": "application/json"})
-    try:
-        with urllib.request.build_opener(NoRedirect()).open(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        gap = data.get("gap") if isinstance(data, dict) else None
-        return gap.get("statement") if isinstance(gap, dict) else None
-    except (urllib.error.URLError, TimeoutError, ValueError):
-        return None
+    response = desk("prepare-task", {"gap": gap_id, "kind": kind}, problem=prob)
+    gap = response.get("gap")
+    if (not isinstance(gap, dict) or gap.get("id") != gap_id or response.get("kind") != kind
+            or not isinstance(gap.get("statement"), str) or not gap["statement"].strip()):
+        raise SystemExit(f"Missing or mismatched frozen statement for {gap_id}. "
+                         "Check --problem or use --expect FILE for a local statement.")
+    return gap["statement"]
 
 
 def _run_lake_build(lean_dir: Path, module: str, *, quiet: bool = False) -> None:
@@ -833,11 +825,6 @@ def leck_command(args: Any) -> int:
             gap_id = args.gap or (infer_gap_id(module, args.problem) if args.kind == "prove" else None)
             if gap_id:
                 expected_statement = _fetch_live_statement(gap_id, kind=args.kind, problem=args.problem)
-                if expected_statement is None:
-                    print(
-                        f"[leck] Warning: could not fetch live frozen statement for {gap_id}; falling back to `leck inspect`.",
-                        file=sys.stderr,
-                    )
 
         res = run_leck_preflight(
             lean_dir=lean_dir,

@@ -155,8 +155,12 @@ class StaticGuardBoundsTests(unittest.TestCase):
             buf = io.StringIO()
             with (
                 patch(
-                    "goldbach_cli.archive_submit._http_json",
-                    return_value=(200, {"gap": {"statement": stmt, "claims_closed": False}}),
+                    "goldbach_cli.archive_submit.desk",
+                    return_value={"kind": "prove", "gap": {
+                        "id": "L-goldbach-cut-43eedbd602c52072bc2f63c4", "file": entry,
+                        "module": "Conjectures.Cuts.Task43eedbd602c52072bc2f63c4",
+                        "statement": stmt, "claims_closed": False,
+                    }},
                 ),
                 patch("sys.argv", ["goldbach_cli.py", "submit", str(tgz), "--dry-run"]),
                 redirect_stdout(buf),
@@ -174,8 +178,12 @@ class StaticGuardBoundsTests(unittest.TestCase):
             buf_file = io.StringIO()
             with (
                 patch(
-                    "goldbach_cli.archive_submit._http_json",
-                    return_value=(200, {"gap": {"statement": stmt, "claims_closed": False}}),
+                    "goldbach_cli.archive_submit.desk",
+                    return_value={"kind": "prove", "gap": {
+                        "id": "L-goldbach-cut-43eedbd602c52072bc2f63c4", "file": entry,
+                        "module": "Conjectures.Cuts.Task43eedbd602c52072bc2f63c4",
+                        "statement": stmt, "claims_closed": False,
+                    }},
                 ),
                 patch("sys.argv", ["goldbach_cli.py", "submit", str(lean_file), "--dry-run"]),
                 redirect_stdout(buf_file),

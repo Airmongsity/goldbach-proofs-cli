@@ -263,7 +263,7 @@ def main():
         help="legacy alias for `submit <archive|dir|.lean>` (prefer `submit`)",
     )
     submit_gap.add_argument("archive", type=Path, help="Path to .lean file, directory, or .tar.gz / .tgz / .zip proof bundle")
-    submit_gap.add_argument("--problem", default="goldbach", help="Desk slug (default: goldbach)")
+    submit_gap.add_argument("--problem", help="Desk slug (default: goldbach)")
     submit_gap.add_argument("--gap", help="Lemma/task ID (auto-inferred for Conjectures.Cuts.Task<24hex>; required for --kind refute)")
     submit_gap.add_argument("--kind", choices=("prove", "refute"), default="prove", help="Submission kind: prove (default) or refute")
     submit_gap.add_argument("--entry-file", help="Explicit entry file path inside archive")
@@ -305,8 +305,9 @@ def main():
     leck_check.add_argument("--kind", choices=("prove", "refute"), default="prove", help="Check prove (P) or refute (¬ P)")
     leck_check.add_argument("--problem", default="goldbach", help="Desk slug (default: goldbach)")
     leck_check.add_argument("--entry-file", help="Explicit entry file path when target is an archive/folder")
-    leck_check.add_argument("--expect", type=Path, help="Local UTF-8 file containing the expected Lean proposition")
-    leck_check.add_argument("--no-expect", action="store_true", help="Skip frozen statement matching and run `leck inspect` only")
+    expected = leck_check.add_mutually_exclusive_group()
+    expected.add_argument("--expect", type=Path, help="Local UTF-8 file containing the expected Lean proposition")
+    expected.add_argument("--no-expect", action="store_true", help="Skip frozen statement matching and run `leck inspect` only")
     leck_check.add_argument("--context", help="Optional +Module scope for --expect in non-Goldbach standalone projects")
     leck_check.add_argument("-j", "--jobs", type=int, default=1, help="Parallel module replay lanes (default: 1)")
     leck_check.add_argument("-t", "--threads", type=int, default=1, help="Kernel threads per module (default: 1)")
@@ -365,7 +366,6 @@ def main():
             if args.kind == "cut":
                 parser.error("--kind cut is not supported for path/archive submissions")
             args.archive = Path(target)
-            args.problem = args.problem or "goldbach"
             args.model = args.model or "unknown"
             args.harness = args.harness or "unknown"
             rc = submit_gap_archive(args)

@@ -130,7 +130,6 @@ class DirectSubmissionTests(unittest.TestCase):
             return {"submission_id": reply, "already_received": True}
 
         with (
-            patch.object(archive_submit, "_http_json", return_value=(200, {"gap": gap})),
             patch.object(archive_submit, "_resolve_handle", return_value="alice"),
             patch.object(archive_submit, "ensure_contributor_pass", return_value="test-pass"),
             patch.object(archive_submit, "desk", side_effect=desk),

@@ -54,7 +54,7 @@ class ProofGuardTests(unittest.TestCase):
                 args = ["goldbach_cli.py", command, tmp, "--gap", GAP["id"], "--dry-run", "--leck", "--project", tmp]
                 with (
                     self.subTest(command=command),
-                    patch.object(archive_submit, "_http_json", return_value=(200, {"gap": GAP})),
+                    patch.object(archive_submit, "desk", return_value={"kind": "prove", "gap": GAP}),
                     patch.object(leck_preflight, "run_leck_preflight", return_value={"ok": True}) as replay,
                     patch("sys.argv", args),
                     redirect_stdout(output),

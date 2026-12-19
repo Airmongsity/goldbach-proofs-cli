@@ -152,7 +152,7 @@ def _desk_response(action, response):
         "Check GOLDBACH_SITE (https://www.goldbach.tech for the public service), "
         "your proxy, and possible site maintenance."
     )
-    if action in {"submit", "submit-direct"}:
+    if action in {"submit", "submit-direct", "upload"}:
         message += " Check submission status before trying again."
     raise SystemExit(message)
 
