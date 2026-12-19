@@ -1,65 +1,41 @@
-# First run on a new machine
+# 首次运行
 
-## 1. Select the client and supply the settings for this command
+从 `goldbach-cli skills list --json` 找到 `goldbach-research-loop/SKILL.md`。示例中的 `scripts/` 和 `examples/` 以该文件所在目录为起点。工作目录另放草稿、语料、审批记录和回执。安装目录可能只读，脚本不会替你寻找其他项目的材料。
 
-| Variable | Needed for |
+## 只在本地试用
+
+使用 Python 3.10 或更新版本。在 skill 根目录运行如下命令。样例仅供离线演练。
+
+```bash
+python scripts/check_texts.py --tasks examples/sample-batch.json
+python scripts/score_tasks.py --tasks examples/sample-batch.json
+python scripts/publish_tasks.py validate examples/sample-batch.json
+```
+
+`validate` 检查文件结构和陈述。文本脚本默认检查卡内的双语字段。需要核对独立作者文本时加 `--texts-json` 和对应文件名。评分报告中的软提示需要人工判断。正式批次另用 `score_tasks.py --format batch` 生成带台名的请求体。
+
+## 选择目标站点
+
+研究脚本和主 CLI 能独立运行，设置不同。每次核对当前工作进程和正确站点。下表中的密钥由用户在进程环境提供，请勿粘贴到命令或对话。
+
+| 设置 | 用途 |
 |---|---|
-| `GOLDBACH_BASE` | `desk_api.py`, HTTP probes and preflight. Set the exact approved HTTPS host and deployment prefix. |
-| `GOLDBACH_TOKEN` | Authenticated identity checks and approved writes. Use a process environment only. |
-| `GOLDBACH_LEAN_REPO` | The locked Lean project with a built Mathlib. |
-| `GOLDBACH_LEAN` | Optional Lean executable. Defaults to `lean`. |
-| `GOLDBACH_PROBE_TASK` | Optional. Enables real PATCH probes before `desk_api.py` writes including previews. Only set for an explicitly approved owned task. |
+| `GOLDBACH_BASE` | 站点基址。正式站 `https://www.goldbach.tech`，预发站 `https://staging.goldbach.tech`。不要追加 `/problems/台名` 或 `/api/v1`。 |
+| `GOLDBACH_AUTH_PASS` | 贡献者可用的只读任务列表凭据。 |
+| `GOLDBACH_TOKEN` | 任务列表、发题人身份、私有作业和获准写入的 Bearer 凭据。读取列表时优先于贡献者凭据。 |
+| `GOLDBACH_LEAN_REPO` | 锁定版本且已构建 Mathlib 的 Lean 项目目录。 |
+| `GOLDBACH_LEAN` | 可选，默认 `lean`。 |
+| `GOLDBACH_RELEASE_REVIEW` | 绑定当前请求、站点和证据的审核文件路径。只在需要审核时指定。 |
+| `GOLDBACH_PROBE_TASK` | 仅显式选择有权写入的自有探测题时使用。常规预检不需要。 |
 
-`publish_tasks.py` uses a built-in production host or the global
-`--staging` option and does not use `GOLDBACH_BASE`. Its `validate` command is
-offline. For the credential and probe rules see [authentication](auth-and-secrets.md).
+`desk_api.py` 和 `preflight.py` 需要 `GOLDBACH_BASE`。`publish_tasks.py` 的在线功能只支持上述两个站点，未指定时默认正式站，显式的 `--staging` 位于子命令前。`watch_desks.py` 的 `base_url` 须与 `GOLDBACH_BASE` 一致才会附带读取凭据。主 CLI 的 `GB_TOKEN`、`GB_URL` 和本机缓存不会自动导入这些脚本。
 
-## 2. Verify with the preflight
+## 验证读取权限
 
+```bash
+python scripts/preflight.py
+python scripts/desk_api.py routes --desk erdos
+python scripts/desk_api.py tasks --desk erdos --status open --summary --limit 50
 ```
-python scripts/preflight.py            # no writes, no token probe
-python scripts/preflight.py --probe    # includes an authorized PATCH probe
-```
 
-It prints one line per check: base URL set, desk reachable, corpus size,
-token candidates found, Lean executable, Lean project, `LEAN_PATH` entries and
-which of them are missing. Exit code 0 means the machine is ready for a
-read-only round; a missing token is reported but does not fail a read-only
-round.
-
-For an authenticated read-only scope check, use the correct site's
-`publish_tasks.py whoami`. Preflight exit 0 for a public read does not certify
-write scope or Lean compatibility. Both task clients require the
-[version-bound review](difficulty-and-review-guide.md#43-发布) at
-`GOLDBACH_RELEASE_REVIEW` for task preview and submission. Offline scoring,
-template generation, public reads and local checks need no credential.
-
-## 3. If something is missing
-
-- **Base URL unknown.** Ask the desk owner. Do not guess, and do not reuse a
-  host from a public issue or a comment.
-- **Missing credential or unsuccessful probe.** Keep public reads separate.
-  Check the selected site, task and current scope before requesting a replacement.
-- **`lean` not found.** Set `GOLDBACH_LEAN` to the full path of the binary, or
-  put the toolchain on `PATH`. A Lean project needs `lake exe cache get` (or an
-  equivalent) before Mathlib is built; without a built `.lake`, elaboration
-  fails with `unknown module prefix 'Mathlib'`.
-- **`GOLDBACH_LEAN_REPO` has no built Mathlib.** `scripts/lean_elab.py --probe`
-  marks every missing `LEAN_PATH` entry. See `references/lean-local-setup.md`.
-
-## 4. What must never leave this machine
-
-- The token value: never printed, never written into a script, a log, a JSON
-  dump, a report, a comment or a commit. Report a SHA-256 prefix and a length
-  instead — `scripts/desk_auth.py` already does this.
-- The desk base URL, if the desk is private. Treat it as configuration, not as
-  content.
-- Anything from another session's working directory. If a Lean checkout or a
-  round directory is shared with another agent, read from it and do not write
-  into it.
-
-## 5. Sharing this package further
-
-Before passing it on, re-run the check in step 2 on the machine that will
-receive it, and remember that the ZIP contains no secrets — the receiver needs
-the base URL and a token from the desk owner out of band.
+预检检查公开概览和受保护的任务列表，同时报告 Lean 配置。仅能访问概览无法通过列表检查。若只需查看单题，可以用 `desk_api.py task` 加题号。`401` 先核对站点和凭据，`403` 检查权限。获得发布身份不意味着获准写入。另见[凭据说明](auth-and-secrets.md)和[锁版 Lean](lean-local-setup.md)。

@@ -35,6 +35,24 @@ class SurveyTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+    def test_compare_supports_real_batches_and_detects_reuse_of_the_same_statement(self):
+        import collision_check
+        candidate = {"id": "L-new", "statement": "∀ x : Nat, x = x", "plain_statement": {"zh": "新文案"}}
+        old = {**candidate, "id": "L-old", "plain_statement": {"zh": "另一种描述"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            new, corpus = Path(tmp) / "batch.json", Path(tmp) / "corpus.json"
+            new.write_text(json.dumps({"desk": "desk", "tasks": [candidate]}), encoding="utf-8-sig")
+            corpus.write_text(json.dumps({old["id"]: old}), encoding="utf-8")
+            out = io.StringIO()
+            with patch.object(sys, "argv", ["check", "--new", str(new), "--corpus", str(corpus)]), redirect_stdout(out):
+                self.assertEqual(collision_check.main(), 1)
+            self.assertIn("L-old", out.getvalue())
+            self.assertIn("1.000", out.getvalue())
+            for incomplete in ({"tasks": [old], "total": 2}, {}, [{"id": "L-id"}], [old, old]):
+                corpus.write_text(json.dumps(incomplete), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    collision_check.corpus_rows(corpus)
+
     def test_get_scope_check_and_preview_never_do_an_implicit_patch(self):
         calls = []
 

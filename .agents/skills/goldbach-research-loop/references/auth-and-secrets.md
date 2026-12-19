@@ -1,88 +1,21 @@
-# Authentication and secrets
+# 研究脚本的身份与权限
 
-## What the credential is
+## 只读优先
 
-A single bearer token for the private research desk at `GOLDBACH_BASE`. It is
-sent as
+公开研究台、路线、单题详情和公开概览可匿名读取。`GET /api/v1/tasks` 需要身份。`GOLDBACH_TOKEN` 用于 Bearer 认证，`GOLDBACH_AUTH_PASS` 可用于读取任务列表。配置前检查目标站点，详见[首次运行](first-run-setup.md)。查作业的完整结果需要有权查看的账号。
 
-```
-Authorization: Bearer <token>
-Accept: application/json
-User-Agent: <anything>
-```
+使用进程级环境或用户已配置的凭据管理器。不要扫描历史记录或尝试别人的凭据。不要把值放进日志、对话、文件、仓库或发题材料。不要把主 CLI 的本机配置复制到可分发 skill。脚本不自动读取主 CLI 的登录缓存。
 
-Public catalogue, route and task reads do not need a credential.
-For the AIForMath sites, `publish_tasks.py whoami` uses authenticated
-`GET /api/v1/whoami` to verify the publish scope. Select the production or
-staging site explicitly as described in [setup](first-run-setup.md).
+- `python scripts/desk_auth.py --list` 在本机检查有无发题凭据，只显示摘要前缀和长度。`--list --validate` 只检查公开路线是否可达。
+- `python scripts/preflight.py` 用 GET 检查任务列表访问能力和本机环境。
+- `python scripts/publish_tasks.py whoami` 只读核对当前正式或预发站账号的发布权限。发布需 `publish` 或 `admin`，不同操作和数据来源还可能有额外限制。
 
-## Credential source
+## 写探测只能显式请求
 
-Supply `GOLDBACH_TOKEN` for one process. The portable client's file fallback
-is disabled here. Keep secrets out of command history, profiles and logs.
-`python scripts/desk_auth.py --list` reports only a digest prefix and length
-offline. A public routes response verifies reachability only.
+常规预检、列表、巡检、发布资格检查和任务预演均不会因为设置了 `GOLDBACH_PROBE_TASK` 而额外 PATCH。仅在用户明确授权对指定自有题做真实写测试时，才考虑 `desk_auth.py --check --probe-task` 加题号，或设置 `GOLDBACH_PROBE_TASK` 后显式执行 `preflight.py --probe`。
 
-## PATCH probes
+探测会读取当前 `program` 再写回相同值。写入可能与其他编辑冲突，无法验证所有权时不要执行。只读授权下禁止探测。即使返回 200，也只能说明这一次请求成功。若失败，报告对应操作和状态，不要更换目标试写。
 
-Only use a task we own and have explicit permission to probe. Set
-`GOLDBACH_PROBE_TASK` to its ID. For `desk_auth.py --check` an explicit
-`--probe-task ID` can also supply it. Neither script can verify ownership for
-you. With no explicit ID no task is chosen. Without this setting,
-`desk_api.py` checks publish/admin scope via read-only whoami. With this
-setting, even a task preview attempts the approved PATCH first. A denied
-PATCH fails that check regardless of scope. Clear the setting after use.
+## 预演与正式提交
 
-A probe reads the task's program and PATCHes that value back. This is a real
-write which can race with an edit. Avoid concurrent edits. A 200 confirms the
-probe only. A 403 on PATCH does not decide route or publication permissions.
-Stop and report the response if a required probe fails. Do not try another
-user's task. See [recorded scope evidence](local-desk-notes.md) for the
-observed operations. A restriction on writes also rules out these probes.
-
-## What must never happen to the token
-
-- Never print it. Report a SHA-256 prefix and a length instead; that is enough
-  to tell two candidates apart.
-- Never write it into any file — not into a script, not into a log, not into a
-  JSON dump, not into a report.
-- Never paste it into a comment, a commit message, a Discussion post or a
-  deliverable.
-- Never commit credentials to a repository.
-- Never ship it inside a package that is handed to another machine. Pass it out
-  of band, or let the receiver ask the desk owner.
-
-## Runtime constraints
-
-Save redacted diagnostics in the current round directory. Keep the skill
-directory free of caches, tokens and run outputs.
-
-## GitHub, for the Discussion side
-
-Discussion work — which this skill does not cover — uses a different
-credential: the `gh` CLI's token, read with
-
-```python
-tok = subprocess.check_output(["gh", "auth", "token"]).decode().strip()
-```
-
-and sent to `https://api.github.com/graphql` as `Authorization: Bearer <tok>`.
-The same rules apply: never print it, never write it to disk.
-
-## Windows 用户级 DPAPI 加载（2026-12-12）
-
-本项目的长期密文保存在当前 Windows 用户的 `GOLDBACH_PUBLISH_TOKEN_DPAPI`。官方工具仍只从进程的 `GOLDBACH_TOKEN` 读明文。用下面的独立 PowerShell 进程块核对正式站身份。执行后清掉临时明文，不打印加载结果或凭据。公开读取、离线评分、Lean、浏览和编译都不要加载。不要从会话历史、快照、文件或其他凭据库自动找备用令牌。
-
-~~~powershell
-$ErrorActionPreference = 'Stop'
-try {
-    . 'D:\AIForMath\tmp\goldbach-errata-20261212-review\followup\v2\Use-GoldbachPublisher.ps1'
-    if ($env:GOLDBACH_BASE -cne 'https://www.goldbach.tech') { throw 'Unexpected site' }
-    py -3 -I -B -X utf8 D:\AIForMath\.agents\skills\goldbach-research-loop\scripts\publish_tasks.py whoami
-    if ($LASTEXITCODE -ne 0) { throw 'Publisher identity check failed' }
-} finally {
-    Remove-Item -LiteralPath Env:GOLDBACH_TOKEN -ErrorAction SilentlyContinue
-}
-~~~
-
-脚本地址以用户提供的本机受信版本为准。若脚本移动、加载失败或用户改变，先核对当前 Windows 用户和原配置。不可把正式站凭据发往预发站或另一个主机。用户授权开台、建路线、预演和提交的范围分别判断。权限列表和服务器身份属于只读核实结果，不能代替用户授权。
+两者都可能把完整叙述和来源发给服务器。先做本地检查，确认用户授权范围、站点、角色、请求体和复核证据后再联网。用 [续查清单](approved-queue.md) 保存去除凭据的作业号、请求摘要和回读结果。不要把预演当成发布授权。

@@ -114,7 +114,7 @@ def main():
             "Use COMMAND --help for options. The same commands work with python -m goldbach_cli."
         ),
     )
-    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("-V", "--version", action="version", version=f"goldbach-cli {__version__}")
     modes = parser.add_subparsers(dest="action", required=True)
     register_commands(modes)
     auth = modes.add_parser("auth", help="authorize the current GitHub CLI account for submissions")

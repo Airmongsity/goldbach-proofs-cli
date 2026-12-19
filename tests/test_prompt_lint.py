@@ -10,64 +10,6 @@ SKILLS_ROOT = REPO_ROOT / ".agents" / "skills"
 LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 HEADING_RE = re.compile(r"^\s*#{1,6}\s+(.+?)\s*$", re.M)
 
-# Known historical references to the original research workspace that predate this PR.
-# Any new broken relative link (even one starting with "../../../../") will still fail lint.
-LEGACY_WORKSPACE_LINK_EXEMPTIONS: set[tuple[str, str]] = {
-    (
-        ".agents/skills/goldbach-research-loop/references/community-reintegration.md",
-        "reports/community-full-workflow-20261214.zh.md",
-    ),
-    (
-        ".agents/skills/goldbach-research-loop/references/decomposition-deliverables.md",
-        "workflow/research-coverage.md",
-    ),
-    (
-        ".agents/skills/goldbach-research-loop/references/decomposition-deliverables.md",
-        "workflow/research-iteration.md",
-    ),
-    (
-        ".agents/skills/goldbach-research-loop/references/decomposition-deliverables.md",
-        "reports/community-full-workflow-20261214.zh.md",
-    ),
-    (
-        ".agents/skills/goldbach-research-loop/references/local-desk-notes.md",
-        "literature/all-scales-eps-elliott-20261211/work/item5/triple-120/exact-density-131/release-133/research/platform-140/production-route-excerpts.txt",
-    ),
-    (
-        ".agents/skills/goldbach-research-loop/references/local-desk-notes.md",
-        "literature/all-scales-eps-elliott-20261211/work/item5/lean-integration-125/community-129/publication-130/130-publication-receipt.json",
-    ),
-    (
-        ".agents/skills/goldbach-research-loop/references/local-desk-notes.md",
-        "literature/all-scales-eps-elliott-20261211/work/item5/lean-integration-125/community-129/publication-130/132-r55-publication-receipt.json",
-    ),
-    (
-        ".agents/skills/goldbach-research-loop/references/local-desk-notes.md",
-        "literature/all-scales-eps-elliott-20261211/work/item5/triple-120/exact-density-131/release-133/publication-138/138-publication-receipt.json",
-    ),
-    (
-        ".agents/skills/goldbach-research-loop/references/local-desk-notes.md",
-        "literature/all-scales-eps-elliott-20261211/work/108-goldbach-package/publish-approved-111.py",
-    ),
-    (
-        ".agents/skills/goldbach-research-loop/references/local-desk-notes.md",
-        "literature/all-scales-eps-elliott-20261211/work/108-goldbach-package/111-authorized-publish-receipt.json",
-    ),
-    (
-        ".agents/skills/goldbach-research-loop/references/local-desk-notes.md",
-        "literature/all-scales-eps-elliott-20261211/work/item5/community-121/publish-approved-122.py",
-    ),
-    (
-        ".agents/skills/goldbach-research-loop/references/local-desk-notes.md",
-        "literature/all-scales-eps-elliott-20261211/work/item5/community-121/122-publication-receipt.json",
-    ),
-    (
-        ".agents/skills/goldbach-research-loop/references/local-desk-notes.md",
-        "literature/all-scales-eps-elliott-20261211/work/item5/triple-120/exact-density-131/release-133/research/platform-140/140-publication-receipt.json",
-    ),
-}
-
-
 def _find_broken_links(
     md_file: Path,
     text: str,
@@ -80,10 +22,11 @@ def _find_broken_links(
             continue
         rel_path, anchor = (raw_target.split("#", 1) + [""])[:2]
         resolved = md_file if not rel_path else (md_file.parent / rel_path).resolve()
-        if resolved.is_relative_to(REPO_ROOT):
-            target_rel = resolved.relative_to(REPO_ROOT).as_posix()
-            if (source_rel, target_rel) in LEGACY_WORKSPACE_LINK_EXEMPTIONS:
-                continue
+        # Installed skills must also be self-contained outside a CLI checkout.
+        skill_root = SKILLS_ROOT / md_file.relative_to(SKILLS_ROOT).parts[0]
+        if not resolved.is_relative_to(skill_root):
+            errors.append(f"Link outside the installed skill {raw_target!r} in {source_rel}")
+            continue
         if not resolved.exists():
             errors.append(f"Broken relative link {raw_target!r} in {source_rel}")
             continue
