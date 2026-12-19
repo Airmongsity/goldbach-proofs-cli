@@ -1,0 +1,197 @@
+"""Read-only survey and first-challenge regressions with synthetic server data."""
+
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+
+import desk_api as api
+import desk_auth as auth
+import parent_target
+import preflight
+import watch_desks as watch
+
+BASE = "https://test.invalid"
+TOKEN = "only-for-synthetic-list-reads"
+
+
+class Response(io.BytesIO):
+    def __init__(self, value, status=200):
+        super().__init__(json.dumps(value).encode())
+        self.status = status
+        self.headers = {}
+
+
+class RedirectedOutputTests(unittest.TestCase):
+    def test_bilingual_batch_does_not_depend_on_the_windows_code_page(self):
+        scripts = Path(__file__).resolve().parent
+        sample = scripts.parent / "examples" / "sample-batch.json"
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(
+                [sys.executable, "-B", str(scripts / "score_tasks.py"), "--tasks", str(sample), "--format", "batch"],
+                cwd=tmp, env={**os.environ, "PYTHONUTF8": "0", "PYTHONIOENCODING": "cp1252"},
+                capture_output=True, encoding="utf-8", timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            rows = json.loads(result.stdout)["tasks"]
+            self.assertIn("∀", rows[0]["statement"])
+            self.assertTrue(rows[0]["plain_statement"]["zh"])
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+
+class SurveyTests(unittest.TestCase):
+    def setUp(self):
+        env = patch.dict(os.environ, {"GOLDBACH_BASE": BASE, "GOLDBACH_TOKEN": TOKEN,
+                                      "GOLDBACH_PROBE_TASK": "L-do-not-patch"}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_compare_supports_real_batches_and_detects_reuse_of_the_same_statement(self):
+        import collision_check
+        candidate = {"id": "L-new", "statement": "∀ x : Nat, x = x", "plain_statement": {"zh": "新文案"}}
+        old = {**candidate, "id": "L-old", "plain_statement": {"zh": "另一种描述"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            new, corpus = Path(tmp) / "batch.json", Path(tmp) / "corpus.json"
+            new.write_text(json.dumps({"desk": "desk", "tasks": [candidate]}), encoding="utf-8-sig")
+            corpus.write_text(json.dumps({old["id"]: old}), encoding="utf-8")
+            out = io.StringIO()
+            with patch.object(sys, "argv", ["check", "--new", str(new), "--corpus", str(corpus)]), redirect_stdout(out):
+                self.assertEqual(collision_check.main(), 1)
+            self.assertIn("L-old", out.getvalue())
+            self.assertIn("1.000", out.getvalue())
+            for incomplete in ({"tasks": [old], "total": 2}, {}, [{"id": "L-id"}], [old, old]):
+                corpus.write_text(json.dumps(incomplete), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    collision_check.corpus_rows(corpus)
+
+    def test_get_scope_check_and_preview_never_do_an_implicit_patch(self):
+        calls = []
+
+        def site(req, **kwargs):
+            calls.append((req.method, urlsplit(req.full_url).path))
+            if req.full_url.endswith("/whoami"):
+                return Response({"scopes": ["publish"]})
+            self.assertEqual(req.get_header("Authorization"), "Bearer " + TOKEN)
+            if req.method == "POST":
+                return Response({"dry_run": True, "ok": True})
+            return Response({"total": 0, "tasks": []})
+
+        with patch("urllib.request.urlopen", side_effect=site), patch.object(watch.OPENER, "open", side_effect=site):
+            rows, report = api.fetch_all_tasks("all")
+            self.assertEqual(rows, {})
+            self.assertTrue(report["complete"])
+            status, _ = watch.fetch_all_desk_tasks(BASE, "example")
+            self.assertEqual(status, 200)
+            with patch.object(api.release_gate, "enforce"), patch.object(api.release_gate, "exact_preview"):
+                code, _ = api.call("POST", "/api/v1/tasks", {"tasks": [{"id": "L-x"}]}, dry_run=True)
+                self.assertEqual(code, 200)
+        self.assertEqual(calls, [
+            ("GET", "/api/v1/tasks"), ("GET", "/api/v1/tasks"),
+            ("GET", "/api/v1/whoami"), ("POST", "/api/v1/tasks"),
+        ])
+
+    def test_contributor_reads_only_lists_on_selected_site(self):
+        with patch.dict(os.environ, {"GOLDBACH_TOKEN": "", "GOLDBACH_AUTH_PASS": "pass"}):
+            self.assertEqual(auth.reader_headers(BASE, "/api/v1/tasks?limit=1"), {"X-Goldbach-Auth": "pass"})
+            self.assertEqual(auth.reader_headers(BASE, "/api/v1/jobs/job_x"), {})
+            self.assertEqual(auth.reader_headers("https://other.invalid", "/api/v1/tasks"), {})
+            self.assertEqual(auth.reader_headers(BASE, "/api/v1/routes"), {})
+            with patch("urllib.request.urlopen", side_effect=AssertionError):
+                self.assertEqual(api.call("PATCH", "/api/v1/tasks/L-x", {})[0], -1)
+
+    def test_401_is_actionable_and_not_retried(self):
+        with patch.object(api, "call", return_value=(401, "{}")) as call, patch("time.sleep") as sleep:
+            rows, report = api.fetch_all_tasks("open")
+        self.assertFalse(rows)
+        self.assertFalse(report["complete"])
+        self.assertIn("GOLDBACH_AUTH_PASS", report["shortfalls"][0])
+        call.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_short_server_pages_preserve_desk_and_full_fields(self):
+        paths = []
+
+        def call(method, path):
+            paths.append(path)
+            query = parse_qs(urlsplit(path).query)
+            self.assertEqual(query["desk"], ["a-test"])
+            self.assertNotIn("summary", query)
+            i = int(query["offset"][0])
+            return 200, json.dumps({"total": 2, "offset": i, "tasks": [
+                {"id": f"L-{i}", "desk": "a-test", "challenge_only": False, "statement": "P"},
+            ]})
+        output, err = io.StringIO(), io.StringIO()
+        with patch.object(api, "call", side_effect=call), redirect_stdout(output), redirect_stderr(err):
+            self.assertEqual(api.main(["tasks", "--desk", "a-test", "--status", "all"]), 0)
+        self.assertEqual(len(paths), 2)
+        self.assertEqual(json.loads(output.getvalue())["L-1"]["statement"], "P")
+        self.assertEqual(json.loads(err.getvalue())["api_total"], 2)
+
+    def test_cli_summary_is_explicit_and_mistyped_options_do_not_write(self):
+        with patch.object(api, "call", return_value=(200, '{"total":0,"tasks":[]}')) as call, (
+            redirect_stdout(io.StringIO())
+        ), redirect_stderr(io.StringIO()):
+            self.assertEqual(api.main(["search", "match", "--limit", "130", "--summary", "--desk", "a"]), 0)
+            self.assertIn("&summary=1", call.call_args.args[1])
+            self.assertIn("&desk=a", call.call_args.args[1])
+            for args in (["tasks", "--limit", "51"], ["tasks", "--status", "opne"],
+                         ["patch", "L-x", "data.json", "--dry-run"], ["post", "data.json", "--comm"]):
+                with self.assertRaises(SystemExit):
+                    api.main(args)
+            call.assert_called_once()
+
+    def test_wrong_desk_duplicate_and_truncated_corpora_fail_closed(self):
+        row = {"id": "L-a", "desk": "a"}
+        for batches in (([dict(row, desk="b")],), ([row], [row]), ([row], [])):
+            pages = [(200, json.dumps({"total": 2, "tasks": batch})) for batch in batches]
+            with patch.object(api, "call", side_effect=pages):
+                _, report = api.fetch_all_tasks("all", desk="a")
+            self.assertFalse(report["complete"])
+
+    def test_incomplete_walk_cannot_write_a_clean_looking_export(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(api, "call", return_value=(401, "{}")), (
+            redirect_stderr(io.StringIO())
+        ):
+            out = Path(tmp) / "tasks.json"
+            self.assertEqual(api.main(["tasks", "--out", str(out)]), 1)
+            self.assertFalse(out.exists())
+
+    def test_wait_reports_actual_verdict_using_get_only(self):
+        for verdict, expected in (("accepted", 0), ("rejected", 1)):
+            with patch.object(api, "call", side_effect=[
+                (200, '{"state":"running"}'),
+                (200, json.dumps({"state": "completed", "result": {"verdict": verdict}})),
+            ]) as request, patch("time.sleep"), redirect_stdout(io.StringIO()):
+                self.assertEqual(api.main(["job", "job_synthetic", "--wait"]), expected)
+                self.assertEqual([c.args for c in request.call_args_list], [("GET", "/api/v1/jobs/job_synthetic")] * 2)
+
+    def test_public_overview_alone_cannot_pass_preflight(self):
+        for code, expected in ((200, 0), (401, 1)):
+            with patch.object(sys, "argv", ["preflight.py"]), patch.object(preflight, "_get", side_effect=[
+                (200, "{}"), (200, "{}"), (code, '{"total":0,"tasks":[]}'),
+            ]), patch.object(preflight, "check_lean", return_value=False), (
+                patch.object(auth, "get_token", side_effect=AssertionError)
+            ), redirect_stdout(io.StringIO()):
+                self.assertEqual(preflight.main(), expected)
+
+    def test_first_challenge_never_infers_claim_policy_from_visible_metadata(self):
+        target = {"id": "L-d-target", "challenge_only": True, "origin": "dynamic", "role": "target", "status": "open"}
+        for rows, observation in (({}, "EMPTY_DESK"), ({"L-d-target": target}, "VISIBLE_CHALLENGES"),
+                                  ({"L-d-target": {}}, "INCOMPLETE")):
+            result = parent_target.routing_observation("d", rows, {"complete": True, "summary": False})
+            self.assertEqual(result["observation"], observation)
+            self.assertEqual(result["track_b_routing"], "UNKNOWN")
+            self.assertFalse(result["claim_checked"])
+        out = io.StringIO()
+        with patch.object(api, "call", return_value=(200, '{"total":0,"tasks":[]}')) as call, redirect_stdout(out):
+            self.assertEqual(api.main(["routing", "--desk", "d"]), 0)
+        self.assertEqual(json.loads(out.getvalue())["observation"], "EMPTY_DESK")
+        self.assertEqual(call.call_args.args[0], "GET")
+        self.assertIn("/api/v1/tasks?", call.call_args.args[1])

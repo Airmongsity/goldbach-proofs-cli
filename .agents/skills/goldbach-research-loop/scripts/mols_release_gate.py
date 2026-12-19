@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from desk_response import emit
 from mols_workflow import scope_check
 from task_contract import validate_row, validate_dependencies, verify_external, check_stub_statement, check_stub_log
 
@@ -253,10 +254,6 @@ def check_one(body, base, task, record, root, commit, now):
         raise ValueError("missing or conflicting desk/route/statement fields")
     if not isinstance(record, dict):
         raise ValueError("missing per-task attestation")
-    authors = record.get("authors")
-    if not isinstance(authors, list) or not authors or not all(present(a) for a in authors):
-        raise ValueError("missing authors")
-    norm = lambda name: name.strip().casefold().lstrip("@")
     if (record.get("payload_sha256") != digest(task)
             or record.get("statement_sha256") != raw_hash(task["statement"].encode("utf-8"))):
         raise ValueError("review not bound to exact task payload/frozen statement")
@@ -266,11 +263,19 @@ def check_one(body, base, task, record, root, commit, now):
         raise ValueError("missing gate attestations")
     wanted = bindings(body, base, task)
     errors = []
+    norm = lambda name: name.strip().casefold().lstrip("@")
+    authors = record.get("authors")
+    if not isinstance(authors, list) or not authors or not all(present(a) and norm(a) for a in authors):
+        errors.append("missing authors")
+        authors = []
     reviewers = set()
     for name in gate_names(task, commit):
         check = checks.get(name)
         try:
             if not isinstance(check, dict) or check.get("status") != "PASS":
+                if name == "track_b_routing":
+                    raise ValueError("same-desk routing UNKNOWN. Use desk_api.py routing --desk "
+                                     + task["desk"] + " for a read-only observation. An empty list cannot verify claims.")
                 raise ValueError("missing or FAIL/UNKNOWN")
             if check.get("fingerprint") != wanted[name]:
                 raise ValueError("stale input binding")
@@ -281,6 +286,8 @@ def check_one(body, base, task, record, root, commit, now):
                 raise ValueError("review timestamp is in the future")
             if name in {"independent_review", "dedupe"}:
                 reviewer = norm(check["reviewer"])
+                if not authors:
+                    raise ValueError("cannot confirm reviewer independence without authors")
                 if not reviewer or reviewer in {norm(a) for a in authors}:
                     raise ValueError("author cannot sign the non-author gate")
                 if reviewer in reviewers:
@@ -343,9 +350,7 @@ def check_one(body, base, task, record, root, commit, now):
                 if (not isinstance(routing, dict) or routing.get("desk") != task["desk"]
                         or routing.get("cohort") != "dynamic"
                         or not badge(routing, "contract_revision")
-                        or any(routing.get(k) != "PASS" for k in
-                               ("research_opt_in", "ordinary_recommendation_excluded",
-                                "ordinary_claim_excluded", "dynamic_creation_supported"))):
+                        or any(routing.get(k) != "PASS" for k in ROUTING_CHECKS)):
                     raise ValueError("same-desk dynamic research pool behavior not proved")
             if name == "authorization":
                 authorization = check.get("authorization")
@@ -408,6 +413,10 @@ def enforce(body, base, commit, review_path=None):
         raise ValueError("Release blocked (no task request sent): " + json.dumps(bad, ensure_ascii=False))
 
 
+ROUTING_CHECKS = ("research_opt_in", "ordinary_recommendation_excluded",
+                  "ordinary_claim_excluded", "dynamic_creation_supported")
+
+
 def skeleton(body, base):
     desk, rows = split(body)
     validate_dependencies(rows)
@@ -417,24 +426,32 @@ def skeleton(body, base):
                   "statement_sha256": raw_hash(t["statement"].encode("utf-8")),
                   "gates": {k: {"status": "UNKNOWN", "fingerprint": v, "reviewer": "", "checked_at": "",
                                 "judgment": "", "evidence": [],
-                                **({"request_sha256": digest(body)} if k == "preview" else {})}
+                                **({"request_sha256": digest(body)} if k == "preview" else {}),
+                                **({"routing": {"desk": t.get("desk", desk), "cohort": "dynamic",
+                                                "contract_revision": "",
+                                                **dict.fromkeys(ROUTING_CHECKS, "UNKNOWN")}}
+                                   if k == "track_b_routing" else {})}
                             for k, v in bindings(body, base, t).items() if k in gate_names(t, True)}}
         for t in rows}}
 
 
 if __name__ == "__main__":
+    from desk_response import utf8_output
+
+    utf8_output()
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("template", "preview", "commit"))
     parser.add_argument("payload")
-    parser.add_argument("--base", default="https://www.goldbach.tech")
+    parser.add_argument("--base", default=os.environ.get("GOLDBACH_BASE") or "https://www.goldbach.tech")
+    parser.add_argument("--out", help="save a new UTF-8 JSON file")
     parser.add_argument("--review")
     args = parser.parse_args()
     raw = load(args.payload)
     if args.action == "template":
-        print(json.dumps(skeleton(raw, args.base), ensure_ascii=False, indent=2))
+        emit(json.dumps(skeleton(raw, args.base), ensure_ascii=False, indent=2), args.out)
     else:
         blocked = issues(raw, args.base, args.action == "commit", args.review, all_desks=True)
-        print(json.dumps({"status": "HOLD" if blocked else "PASS", "blocked": blocked},
-                         ensure_ascii=False, indent=2))
+        emit(json.dumps({"status": "HOLD" if blocked else "PASS", "blocked": blocked},
+                        ensure_ascii=False, indent=2), args.out)
         raise SystemExit(1 if blocked else 0)

@@ -168,7 +168,7 @@ class Client:
     def check_scope(self):
         doc = self.request("whoami")
         scopes = doc.get("scopes")
-        if not isinstance(scopes, list) or "publish" not in scopes:
+        if not isinstance(scopes, list) or not ("publish" in scopes or "admin" in scopes):
             raise PublishError("The token does not have publish scope on this site.")
         print("Publisher verified. Site:", self.base)
 
@@ -265,8 +265,15 @@ def main(argv=None):
     mode.add_argument("--publish", action="store_true", help="verify stored previews, then submit without repeating them")
     pub.add_argument("--batch-size", type=int, choices=range(1, 11), default=10, metavar="1..10")
     args = parser.parse_args(argv)
-    base = STAGING if args.staging else PRODUCTION
+    base = os.environ.get("GOLDBACH_BASE", "").strip().rstrip("/") or PRODUCTION
     try:
+        if args.command != "validate":
+            if args.staging and "GOLDBACH_BASE" in os.environ and base != STAGING:
+                raise PublishError("--staging conflicts with GOLDBACH_BASE. Select one site.")
+            if args.staging:
+                base = STAGING
+            if base not in (PRODUCTION, STAGING):
+                raise PublishError("This publisher supports only production and staging. Check GOLDBACH_BASE.")
         if args.command == "read":
             if not valid_id(args.id):
                 raise ValueError("invalid task ID")
@@ -285,6 +292,8 @@ def main(argv=None):
                 return 0
         if args.command == "publish-json":
             # Check cross-batch dependencies and every exact envelope before credentials.
+            if any(t.get("desk") != (desk or "goldbach") for t in tasks):
+                raise ValueError("use a matching top-level desk, e.g. score_tasks.py --format batch")
             validate_dependencies(tasks)
             positions = {t["id"]: i for i, t in enumerate(tasks)}
             for i, task in enumerate(tasks):
@@ -304,4 +313,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    from desk_response import utf8_output
+
+    utf8_output()
     sys.exit(main())

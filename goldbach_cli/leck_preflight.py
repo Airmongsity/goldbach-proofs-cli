@@ -31,20 +31,19 @@ import tarfile
 import tempfile
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
 from typing import Any
 
-from .config import SITE, infer_problem_for_gap
-from .http_auth import NoRedirect, desk
+from .catalogue import resolve_task_problem
+from .http_auth import desk
+from .lean_guard import parse_import_header
 
 DEFAULT_LECK_VERSION = "0.5.3"
 LECK_GITHUB_REPO = "Goldbach-Proofs/leck"
 ALLOWED_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 
-_IMPORT_LINE_RE = re.compile(r"^import ([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*)[ \t]*$")
 _GRH_IMPORT_RE = re.compile(r"^(?:Main|Statements|Lib(?:\.|$)|New(?:\.|$)|ResearchSupport\.GRH(?:$|Source\.))")
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
@@ -147,6 +146,7 @@ def _download_bytes(url: str, *, timeout: int = 120) -> bytes:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.read()
     except urllib.error.HTTPError as err:
+        err.close()
         raise SystemExit(f"Failed to download {url}: HTTP {err.code} {err.reason}") from None
     except urllib.error.URLError as err:
         raise SystemExit(f"Failed to download {url}: {err.reason}") from None
@@ -161,6 +161,7 @@ def _download_file(url: str, dst: Path, *, timeout: int = 300) -> None:
         with urllib.request.urlopen(req, timeout=timeout) as resp, dst.open("wb") as out:
             shutil.copyfileobj(resp, out, length=256 * 1024)
     except urllib.error.HTTPError as err:
+        err.close()
         raise SystemExit(f"Failed to download {url}: HTTP {err.code} {err.reason}") from None
     except urllib.error.URLError as err:
         raise SystemExit(f"Failed to download {url}: {err.reason}") from None
@@ -351,24 +352,19 @@ def discover_lake_olean_dirs(lean_dir: Path) -> list[Path]:
         for p in sorted(pkgs.glob("*/.lake/build/lib/lean")):
             if p.is_dir():
                 dirs.append(p)
-    return dirs
+    # Keep package precedence from the lexical paths. Resolve each directory
+    # once so every .olean lookup need not cross a mount to follow a symlink
+    # (e.g. a WSL checkout on /mnt/c with packages in the Linux filesystem).
+    return [d.resolve() for d in dirs]
 
 
 def _parse_imports(lean_file: Path) -> list[str]:
-    imports: list[str] = []
     try:
         text = lean_file.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return imports
-    for raw in text.splitlines():
-        line = raw.rstrip("\r")
-        if line.strip() == "":
-            continue
-        m = _IMPORT_LINE_RE.match(line)
-        if not m:
-            break
-        imports.append(m.group(1))
-    return imports
+        return []
+    imports, _ = parse_import_header(text)
+    return [mod for _, mod in imports]
 
 
 def _is_baseline_module(mod: str) -> bool:
@@ -513,22 +509,15 @@ def _parse_json_tail(stdout: str) -> dict[str, Any] | None:
     return None
 
 
-def _fetch_live_statement(gap_id: str, *, kind: str = "prove", problem: str = "goldbach") -> str | None:
-    prob = infer_problem_for_gap(gap_id, problem)
-    if kind == "refute":
-        prep = desk("prepare-task", {"gap": gap_id, "kind": "refute"}, problem=prob)
-        gap = prep.get("gap") if isinstance(prep, dict) else None
-        return gap.get("statement") if isinstance(gap, dict) else None
-    prefix = "" if prob == "goldbach" else f"/problems/{prob}"
-    url = f"{SITE}{prefix}/api/desk/task?{urllib.parse.urlencode({'gap': gap_id})}"
-    req = urllib.request.Request(url, headers={"Accept": "application/json"})
-    try:
-        with urllib.request.build_opener(NoRedirect()).open(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        gap = data.get("gap") if isinstance(data, dict) else None
-        return gap.get("statement") if isinstance(gap, dict) else None
-    except (urllib.error.URLError, TimeoutError, ValueError):
-        return None
+def _fetch_live_statement(gap_id: str, *, kind: str = "prove", problem: str | None = None) -> str:
+    prob = resolve_task_problem(gap_id, problem)
+    response = desk("prepare-task", {"gap": gap_id, "kind": kind}, problem=prob)
+    gap = response.get("gap")
+    if (not isinstance(gap, dict) or gap.get("id") != gap_id or response.get("kind") != kind
+            or not isinstance(gap.get("statement"), str) or not gap["statement"].strip()):
+        raise SystemExit(f"Missing or mismatched frozen statement for {gap_id}. "
+                         "Check --problem or use --expect FILE for a local statement.")
+    return gap["statement"]
 
 
 def _run_lake_build(lean_dir: Path, module: str, *, quiet: bool = False) -> None:
@@ -827,14 +816,9 @@ def leck_command(args: Any) -> int:
         if args.expect:
             expected_statement = Path(args.expect).expanduser().read_text(encoding="utf-8").strip()
         elif not args.no_expect:
-            gap_id = args.gap or (infer_gap_id(module, args.problem) if args.kind == "prove" else None)
+            gap_id = args.gap or (infer_gap_id(module, args.problem or "goldbach") if args.kind == "prove" else None)
             if gap_id:
                 expected_statement = _fetch_live_statement(gap_id, kind=args.kind, problem=args.problem)
-                if expected_statement is None:
-                    print(
-                        f"[leck] Warning: could not fetch live frozen statement for {gap_id}; falling back to `leck inspect`.",
-                        file=sys.stderr,
-                    )
 
         res = run_leck_preflight(
             lean_dir=lean_dir,

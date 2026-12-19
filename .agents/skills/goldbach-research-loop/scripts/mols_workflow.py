@@ -174,6 +174,9 @@ def transition(entries, key, update, now):
 
 
 if __name__ == "__main__":
+    from desk_response import utf8_output
+
+    utf8_output()
     import argparse
     from pathlib import Path
     from mols_release_gate import load

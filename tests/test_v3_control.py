@@ -5,6 +5,9 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -12,6 +15,25 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from goldbach_cli import entrypoint, submissions, v3_control
+
+
+class SiteConfigTests(unittest.TestCase):
+    def test_cli_uses_main_site_without_an_override(self) -> None:
+        env = os.environ.copy()
+        env.pop("GOLDBACH_SITE", None)
+        site = subprocess.check_output(
+            [sys.executable, "-c", "from goldbach_cli.config import SITE; print(SITE)"],
+            cwd=Path(__file__).resolve().parents[1], env=env, text=True,
+        )
+        self.assertEqual(site.strip(), "https://www.goldbach.tech")
+
+    def test_cli_preserves_custom_site_and_removes_trailing_slash(self) -> None:
+        env = dict(os.environ, GOLDBACH_SITE="https://staging.goldbach.tech/custom/")
+        site = subprocess.check_output(
+            [sys.executable, "-c", "from goldbach_cli.config import SITE; print(SITE)"],
+            cwd=Path(__file__).resolve().parents[1], env=env, text=True,
+        )
+        self.assertEqual(site.strip(), "https://staging.goldbach.tech/custom")
 
 
 class V3ControlTests(unittest.TestCase):
@@ -47,7 +69,12 @@ class V3ControlTests(unittest.TestCase):
             outside = root / "Outside.lean"
             outside.write_bytes(b"import Mathlib\n")
             link = folder / "Helper.lean"
-            link.symlink_to(outside)
+            try:
+                link.symlink_to(outside)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) != 1314:
+                    raise
+                self.skipTest("Windows account lacks permission to create a symlink")
             with self.assertRaises(SystemExit) as ctx:
                 v3_control.collect_submission_files(folder, "Main.lean")
             self.assertIn(str(link), str(ctx.exception))
@@ -93,15 +120,18 @@ class V3ControlTests(unittest.TestCase):
                 response = urlopen.return_value.__enter__.return_value
                 response.status = 200
                 response.headers = {"Content-Type": "application/json"}
-                response.read.return_value = json.dumps({"target_file": entry, "submission_id": "demo"}).encode()
+                response.read.return_value = json.dumps({
+                    "target_file": entry, "target_module": "Conjectures.Goldbach.Demo",
+                    "task": {"id": "L-goldbach-demo", "statement": "True"}, "submission_id": "demo",
+                }).encode()
                 argv = ["submit", "L-goldbach-demo", "unused", "--skip-preflight"] + extra
                 if content_type is None:
                     with self.assertRaisesRegex(SystemExit, "telemetry.*JSON"):
                         v3_control.main(argv)
-                    self.assertEqual(urlopen.call_count, 3)
+                    self.assertEqual(urlopen.call_count, 1)
                     continue
                 v3_control.main(argv)
-                self.assertEqual(urlopen.call_count, 4)
+                self.assertEqual(urlopen.call_count, 2)
                 request = urlopen.call_args.args[0]
                 self.assertIn("/api/v1/submissions", request.full_url)
                 self.assertEqual(request.get_header("Content-type"), content_type)
@@ -136,7 +166,7 @@ class V3ControlTests(unittest.TestCase):
                 encoding="utf-8",
             )
             fake_client = MagicMock()
-            fake_client.request.return_value = {"status": "published", "tasks": [{"id": "L-goldbach-demo"}]}
+            fake_client.request.return_value = {"dry_run": True, "ok": True, "validated": 1}
             buf = io.StringIO()
             with (
                 patch("goldbach_cli.v3_control.build_client", return_value=fake_client),
@@ -155,7 +185,7 @@ class V3ControlTests(unittest.TestCase):
                 json_body={"desk": "goldbach", "tasks": [{"id": "L-goldbach-demo", "statement": "1 + 1 = 2"}]},
             )
             out = json.loads(buf.getvalue())
-            self.assertEqual(out["status"], "published")
+            self.assertTrue(out["dry_run"])
 
     def test_v3_task_move_visibility_delete_and_route_delete(self) -> None:
         fake_client = MagicMock()
@@ -170,11 +200,11 @@ class V3ControlTests(unittest.TestCase):
             )
 
             with redirect_stdout(io.StringIO()):
-                v3_control.main(["task", "visibility", "L-goldbach-x", "--visibility", "hidden", "--reason", "draft"])
+                v3_control.main(["task", "visibility", "L-goldbach-x", "--visibility", "reserve", "--reason", "draft"])
             fake_client.request.assert_called_with(
                 "POST",
                 "/api/v1/tasks/L-goldbach-x/visibility",
-                json_body={"visibility": "hidden", "reason": "draft"},
+                json_body={"visibility": "reserve", "reason": "draft"},
             )
 
             with redirect_stdout(io.StringIO()):
@@ -337,7 +367,7 @@ class V3ControlTests(unittest.TestCase):
             "tasks": [{"id": "L-goldbach-1", "desk": "goldbach", "points": 5, "readiness": "ready"}],
         }
         with patch.object(v3_control, "build_client", return_value=fake_client):
-            res = catalogue.list_tasks("goldbach", 100, compact=True)
+            res = catalogue.list_tasks("goldbach", 100, compact=True, include_challenges=True)
         self.assertEqual(res["problem"], "goldbach")
         self.assertEqual(res["available"], 1)
         self.assertEqual(res["tasks"][0]["id"], "L-goldbach-1")
@@ -421,7 +451,7 @@ class V3ControlTests(unittest.TestCase):
             patch.object(v3_control, "build_client", return_value=client),
             patch.object(v3_control, "urlopen", return_value=fake_resp) as mock_open,
         ):
-            res = catalogue.list_tasks("goldbach", 100, compact=True)
+            res = catalogue.list_tasks("goldbach", 100, compact=True, include_challenges=True)
         self.assertEqual(res["tasks"][0]["id"], "L-goldbach-pass-1")
         req = mock_open.call_args.args[0]
         self.assertEqual(req.get_header("X-goldbach-auth"), cpass)

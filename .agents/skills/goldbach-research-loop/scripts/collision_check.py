@@ -26,8 +26,8 @@ Usage:
   python collision_check.py --new <new.json> --corpus <existing.json> [--thresh 0.30]
   python collision_check.py --corpus <existing.json> --sweep-only
 
-`new.json`      list of objects with `id` and `text` (or `plain_zh`).
-`corpus.json`   either a list of task objects or a dict keyed by task id.
+Both inputs can be a task object, a list, a {"tasks": [...]} batch or
+an ID-indexed export. Drafts may use `text` or `plain_zh`.
                 Task objects may carry plain_statement.zh / .en and statement.
 
 `--sweep-only` runs pass 3 alone: it prints which existing tasks mention each
@@ -88,38 +88,63 @@ def jac(a, b):
     inter = len(a & b)
     if not inter:
         return 0.0
-    return inter / float(len(a | b))
+    return inter / float(len(a) + len(b) - inter)
+
+
+def _task_rows(path):
+    def unique(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"{path}: duplicate key {key!r}")
+            obj[key] = value
+        return obj
+
+    with open(path, encoding="utf-8-sig") as fh:
+        raw = json.load(fh, object_pairs_hook=unique)
+    if isinstance(raw, dict) and "tasks" in raw:
+        rows = raw["tasks"]
+        if (not isinstance(rows, list) or raw.get("total", len(rows)) != len(rows)
+                or raw.get("has_more") or raw.get("offset", 0)):
+            raise ValueError(f"{path}: incomplete task export. Use desk_api.py tasks --status all")
+    elif isinstance(raw, dict) and "id" in raw:
+        rows = [raw]
+    elif isinstance(raw, dict):
+        if any(not isinstance(t, dict) or t.get("id") != key for key, t in raw.items()):
+            raise ValueError(f"{path}: expected a task index keyed by ID")
+        rows = list(raw.values())
+    else:
+        rows = raw
+    if not isinstance(rows, list) or not rows:
+        raise ValueError(f"{path}: no tasks to compare. Check coverage before continuing")
+    seen = set()
+    for t in rows:
+        tid = t.get("id") if isinstance(t, dict) else None
+        if not isinstance(tid, str) or not tid.strip() or tid in seen:
+            raise ValueError(f"{path}: missing or repeated task ID")
+        seen.add(tid)
+        ps = t.get("plain_statement") or {}
+        if isinstance(ps, str):
+            ps = {"zh": ps}
+        if not isinstance(ps, dict):
+            raise ValueError(f"{path}: {tid} needs text or a bilingual plain_statement")
+        zh = ps.get("zh") or t.get("plain_zh") or t.get("text") or ""
+        en = ps.get("en") or t.get("plain_en") or ""
+        stmt = t.get("statement") or ""
+        if not all(isinstance(x, str) for x in (zh, en, stmt)) or not (zh + en + stmt).strip():
+            raise ValueError(f"{path}: {tid} needs full text or statement. Do not compare summary rows")
+        yield {"id": tid, "route": t.get("route_id"), "desk": t.get("desk"),
+               "zh": zh, "en": en, "stmt": stmt, "text": zh or en or stmt,
+               "g": [grams(norm(s)) for s in (zh, en, stmt) if s],
+               "blob": (zh + " " + en + " " + stmt).lower()}
 
 
 def corpus_rows(path):
-    with open(path, encoding="utf-8") as fh:
-        raw = json.load(fh)
-    items = raw.values() if isinstance(raw, dict) else raw
-    rows = []
-    for t in items:
-        if not isinstance(t, dict):
-            continue
-        ps = t.get("plain_statement")
-        zh = ps.get("zh", "") if isinstance(ps, dict) else ""
-        en = ps.get("en", "") if isinstance(ps, dict) else ""
-        st = t.get("statement") or ""
-        rows.append({"id": t.get("id"), "route": t.get("route_id"),
-                     "desk": t.get("desk"), "zh": zh, "en": en, "stmt": st,
-                     "g": [grams(norm(zh)), grams(norm(en)), grams(norm(st))],
-                     "blob": (zh + " " + en + " " + st).lower()})
-    return rows
+    return list(_task_rows(path))
 
 
 def new_rows(path):
-    with open(path, encoding="utf-8") as fh:
-        raw = json.load(fh)
-    out = []
-    for t in raw:
-        text = t.get("text") or t.get("plain_zh") or ""
-        if not text and isinstance(t.get("plain_statement"), dict):
-            text = t["plain_statement"].get("zh", "")
-        out.append({"id": t.get("id"), "text": text, "g": grams(norm(text))})
-    return out
+    return list(_task_rows(path))
 
 
 def sweep(ex):
@@ -146,7 +171,13 @@ def main():
                     help="run the keyword sweep alone, no candidate batch needed")
     a = ap.parse_args()
 
-    ex = corpus_rows(a.corpus)
+    if not 0 <= a.thresh <= 1 or a.top < 1:
+        ap.error("use --thresh between 0 and 1 and a positive --top")
+    try:
+        ex = corpus_rows(a.corpus)
+        new = new_rows(a.new) if a.new and not a.sweep_only else []
+    except (OSError, ValueError) as exc:
+        ap.error(str(exc))
     print("=" * 78)
     print("COLLISION CHECK   corpus=%d  threshold=%.2f%s"
           % (len(ex), a.thresh, "  [sweep only]" if a.sweep_only else ""))
@@ -162,7 +193,6 @@ def main():
     if not a.new:
         ap.print_help()
         return 1
-    new = new_rows(a.new)
     print("new=%d" % len(new))
 
     ex_ids = {r["id"] for r in ex}
@@ -176,7 +206,7 @@ def main():
     for r in new:
         scored = []
         for e in ex:
-            s = max([jac(r["g"], g) for g in e["g"]] or [0.0])
+            s = max(jac(x, y) for x in r["g"] for y in e["g"])
             if s > 0:
                 scored.append((s, e))
         scored.sort(key=lambda x: -x[0])
@@ -205,4 +235,7 @@ def main():
 
 
 if __name__ == "__main__":
+    from desk_response import utf8_output
+
+    utf8_output()
     sys.exit(main())

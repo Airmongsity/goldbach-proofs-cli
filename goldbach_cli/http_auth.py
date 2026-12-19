@@ -12,6 +12,7 @@
 import base64
 import gzip
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -19,12 +20,15 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import zlib
 from pathlib import Path
 
 from .config import (
+    DEFAULT_SITE,
     LEASE_TOKEN,
     SITE,
     _RETRYABLE_STATUS,
+    cli_command,
     save,
     user_auth_store_path,
     user_lease_store_path,
@@ -81,6 +85,31 @@ def _format_ban_hint(body):
     return "; ".join(parts)
 
 
+def _task_closed_hint(body):
+    # Only translate known codes. Keep arbitrary server fields in DeskRefusal.details.
+    detail = body.get("task_closed_detail")
+    if isinstance(detail, str):
+        hint = {
+            "closed": "the task lifecycle is closed",
+            "statement_drift": "the listed statement does not match the open record",
+            "missing_opening": "the task has no opening record",
+            "no_binding": "the task has no active lifecycle binding",
+        }.get(detail)
+        if hint:
+            return hint
+    status = body.get("gap_status")
+    if isinstance(status, str):
+        return {
+            "claims_closed": "claims are closed",
+            "cut_inactive": "the generated task is no longer active",
+            "proved": "the task is already proved",
+            "refuted": "the task has been refuted",
+            "reward_window_closed": "the reward window has closed",
+            "statement_changed": "the task statement changed",
+        }.get(status, "")
+    return ""
+
+
 def _read_decoded(response, limit=None):
     raw = response.read() if limit is None else response.read(limit)
     if raw and (getattr(response, "headers", None) or {}).get("Content-Encoding", "").strip().lower() == "gzip":
@@ -89,6 +118,54 @@ def _read_decoded(response, limit=None):
         except OSError:
             pass
     return raw
+
+
+def _error_json(error, limit=8192):
+    """Consume and close refused requests even on proxy pages and broken gzip."""
+    with error:
+        try:
+            value = json.loads(_read_decoded(error, limit))
+        except (ValueError, EOFError, OSError, http.client.HTTPException, zlib.error, RecursionError):
+            return None
+        return value if isinstance(value, dict) else None
+
+
+def _desk_response(action, response):
+    """Parse a successful Desk RPC without echoing an unexpected response body."""
+    try:
+        raw = _read_decoded(response)
+    except http.client.IncompleteRead:
+        received = "an incomplete response"
+    except (EOFError, zlib.error):
+        received = "an unreadable gzip response"
+    else:
+        try:
+            result = json.loads(raw)
+        except (ValueError, RecursionError):
+            headers = getattr(response, "headers", None) or {}
+            media_type = headers.get("Content-Type", "").partition(";")[0].strip().lower()
+            if not raw.strip():
+                received = "an empty response"
+            elif media_type == "text/html" or raw.lstrip()[:16].lower().startswith((b"<!doctype html", b"<html")):
+                received = "HTML"
+            else:
+                received = "invalid JSON"
+        else:
+            if isinstance(result, dict):
+                return result
+            received = "a non-object JSON value"
+
+    # A 2xx reply with an unreadable body does not establish refusal of a write.
+    status = getattr(response, "status", None)
+    status_text = f" (HTTP {status})" if status is not None else ""
+    message = (
+        f"Desk {action} returned {received}{status_text}. Expected a JSON object. "
+        "Check GOLDBACH_SITE (https://www.goldbach.tech for the public service), "
+        "your proxy, and possible site maintenance."
+    )
+    if action in {"submit", "submit-direct", "upload"}:
+        message += " Check submission status before trying again."
+    raise SystemExit(message)
 
 
 def desk(action, data, token=None, *, problem="goldbach", auth_pass=None):
@@ -121,27 +198,18 @@ def desk(action, data, token=None, *, problem="goldbach", auth_pass=None):
         )
         try:
             with urllib.request.build_opener(NoRedirect()).open(request, timeout=30) as response:
-                return json.loads(_read_decoded(response))
+                return _desk_response(action, response)
         except urllib.error.HTTPError as error:
             retry_after = _parse_retry_after(error.headers, min(4.0, float(attempt + 1))) if error.code == 429 else None
             if attempt + 1 < attempts and error.code in retry_codes:
-                try:
-                    error.close()
-                except Exception:
-                    pass
+                error.close()
                 delay = retry_after if retry_after is not None else min(4, attempt + 1)
                 time.sleep(delay)
                 continue
-            try:
-                body = json.loads(_read_decoded(error, 8192))
-                message = body.get("error", "request refused") if isinstance(body, dict) else "request refused"
-            except (ValueError, AttributeError):
-                body = {}
+            body = _error_json(error) or {}
+            message = body.get("error")
+            if not isinstance(message, str):
                 message = "request refused"
-            if token:
-                message = str(message).replace(token, "[hidden]")
-            if isinstance(data.get("token"), str):
-                message = str(message).replace(data["token"], "[hidden]")
             hint = ""
             if message == "already_reporting":
                 hint = f"reporting {body.get('gap')} on {body.get('desk')}; use report GAP --replace {body.get('lease_id')} to switch"
@@ -156,6 +224,12 @@ def desk(action, data, token=None, *, problem="goldbach", auth_pass=None):
                 detail_msg = str(body.get("reason") or body.get("message") or "").strip()
                 if detail_msg and detail_msg != str(message):
                     hint = detail_msg
+                elif error.code == 409 and message == "task_closed":
+                    hint = _task_closed_hint(body)
+            for secret in (token, data.get("token"), auth_pass, staging_auth):
+                if isinstance(secret, str) and secret:
+                    message = message.replace(secret, "[hidden]")
+                    hint = hint.replace(secret, "[hidden]")
             raise DeskRefusal(
                 action,
                 error.code,
@@ -193,16 +267,14 @@ def post_control_plane_hard_flag(task_id, payload, *, auth_pass=None, bearer_tok
     )
     try:
         with urllib.request.build_opener(NoRedirect()).open(req, timeout=30) as response:
-            return json.loads(_read_decoded(response))
+            return _desk_response("flag-hard", response)
     except urllib.error.HTTPError as error:
-        try:
-            body = json.loads(_read_decoded(error, 8192))
-            code = body.get("error", "request refused") if isinstance(body, dict) else "request refused"
-            msg = body.get("message", "") if isinstance(body, dict) else ""
-        except (ValueError, AttributeError):
-            body = {}
-            code = "request refused"
-            msg = ""
+        body = _error_json(error) or {}
+        code = str(body.get("error") or "request refused")
+        msg = str(body.get("message") or "")
+        for secret in (auth_pass, bearer_token, staging_auth):
+            if secret:
+                code, msg = code.replace(secret, "[hidden]"), msg.replace(secret, "[hidden]")
         raise DeskRefusal("flag-hard", error.code, code, hint=msg, details=body if isinstance(body, dict) else {}) from None
     except (urllib.error.URLError, TimeoutError) as error:
         reason = getattr(error, "reason", error)
@@ -225,12 +297,10 @@ def load_public_json(opener, url, *, attempts=3):
         except urllib.error.HTTPError as error:
             if attempt + 1 < attempts and error.code in {429, 502, 503, 504}:
                 delay = _parse_retry_after(error.headers, float(2 ** attempt)) if error.code == 429 else float(min(4, attempt + 1))
-                try:
-                    error.close()
-                except Exception:
-                    pass
+                error.close()
                 time.sleep(delay)
                 continue
+            error.close()
             raise
 
 
@@ -238,59 +308,51 @@ def manifest_digest(manifest):
     return hashlib.sha256(json.dumps(manifest, separators=(",", ":")).encode()).hexdigest()
 
 
+LEGACY_SITES = frozenset({DEFAULT_SITE, "https://www.movan.tech/goldbach"})
+
+
+def _cache_key(handle, site):
+    # Retain the original key for the primary site for older CLI versions.
+    return handle.lower() if site == DEFAULT_SITE else f"{handle.lower()}@{site}"
+
+
+def _find_pass(*, handle="", site=None, min_lifetime=60):
+    site = (site or SITE).rstrip("/")
+    try:
+        entries = json.loads(user_auth_store_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(entries, dict):
+        return ""
+    cutoff = int(time.time()) + min_lifetime
+    best_updated, best_pass = -1, ""
+    for key, item in entries.items():
+        if not isinstance(item, dict):
+            continue
+        if "site" in item:
+            if item["site"] != site:
+                continue
+        elif site not in LEGACY_SITES:
+            continue
+        if handle and key not in (handle.lower(), _cache_key(handle, site)):
+            continue
+        token = item.get("contributor_pass")
+        updated = item.get("updated_at", 0)
+        if (isinstance(token, str) and token and type(item.get("expires_at")) is int
+                and item["expires_at"] > cutoff and type(updated) is int and updated >= best_updated):
+            best_updated, best_pass = updated, token
+    return best_pass
+
+
 def load_cached_contributor_pass(handle):
     if not handle:
         return None
-    try:
-        store = user_auth_store_path()
-        if not store.is_file():
-            return None
-        entries = json.loads(store.read_text(encoding="utf-8"))
-        if not isinstance(entries, dict):
-            return None
-        item = entries.get(handle.lower())
-        if (isinstance(item, dict)
-                and isinstance(item.get("contributor_pass"), str)
-                and isinstance(item.get("expires_at"), int)
-                and item["expires_at"] > int(time.time()) + 3600):
-            return item["contributor_pass"]
-    except (OSError, ValueError):
-        return None
-    return None
+    return _find_pass(handle=handle, min_lifetime=3600) or None
 
 
-def load_latest_cached_contributor_pass(handle=""):
-    env_pass = os.environ.get("GOLDBACH_AUTH_PASS", "").strip()
-    if env_pass:
-        return env_pass
-    if handle:
-        cached = load_cached_contributor_pass(handle)
-        if cached:
-            return cached
-    try:
-        store = user_auth_store_path()
-        if not store.is_file():
-            return ""
-        entries = json.loads(store.read_text(encoding="utf-8"))
-        if not isinstance(entries, dict):
-            return ""
-        now = int(time.time())
-        best_pass = ""
-        best_updated = -1
-        for item in entries.values():
-            if not isinstance(item, dict):
-                continue
-            token = item.get("contributor_pass")
-            expires_at = item.get("expires_at")
-            updated_at = item.get("updated_at", 0)
-            if (isinstance(token, str) and token
-                    and isinstance(expires_at, int) and expires_at > now + 60
-                    and isinstance(updated_at, int) and updated_at >= best_updated):
-                best_pass = token
-                best_updated = updated_at
-        return best_pass
-    except (OSError, ValueError):
-        return ""
+def load_latest_cached_contributor_pass(handle="", *, site=None):
+    # Never fall back from a named account to another user's most recent pass.
+    return _find_pass(handle=handle, site=site)
 
 
 def save_cached_contributor_pass(handle, contributor_pass, github_uid, expires_at):
@@ -302,7 +364,8 @@ def save_cached_contributor_pass(handle, contributor_pass, github_uid, expires_a
             entries = {}
     except (OSError, ValueError):
         entries = {}
-    entries[handle.lower()] = {
+    entries[_cache_key(handle, SITE)] = {
+        "site": SITE,
         "contributor_pass": contributor_pass,
         "github_uid": github_uid,
         "expires_at": expires_at,
@@ -332,7 +395,7 @@ def authorize_contributor_device(problem, handle):
         if type(delay) is not int or not 1 <= delay <= 1800:
             raise SystemExit("The Goldbach desk returned an invalid authorization interval.")
         if time.time() + delay >= expires:
-            raise SystemExit("GitHub authorization expired. Run `python tools/goldbach.py auth` to retry.")
+            raise SystemExit(f"GitHub authorization expired. Run `{cli_command()} auth` to retry.")
         time.sleep(delay)
         try:
             grant = desk("auth-device-poll", {"ticket": ticket}, problem=problem)
@@ -368,8 +431,8 @@ def authorize_contributor_device(problem, handle):
         return grant
 
 
-def ensure_contributor_pass(problem, handle, *, gist=None, challenge_token=None, expires_at=None):
-    cached = load_cached_contributor_pass(handle)
+def ensure_contributor_pass(problem, handle, *, gist=None, challenge_token=None, expires_at=None, refresh=False):
+    cached = None if refresh else load_cached_contributor_pass(handle)
     if cached and gist is None:
         return cached
     if gist is not None:
@@ -401,6 +464,7 @@ def record_user_lease(token, *, handle, problem, gap=None, kind="prove"):
         entries = [item for item in entries if isinstance(item, dict) and item.get("token") != token]
         entries.append({
             "token": token,
+            "site": SITE,
             "handle": handle.lower(),
             "problem": problem,
             "gap": gap,

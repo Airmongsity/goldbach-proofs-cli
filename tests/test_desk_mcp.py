@@ -6,7 +6,7 @@ import io
 import json
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -184,7 +184,236 @@ class DeskValidationAndCliTests(unittest.TestCase):
             )
 
 
+class DeskOutcomesTests(unittest.TestCase):
+    def setUp(self):
+        self.client = MagicMock()
+        self.client.base_url = "https://example.invalid"
+        self.desk = {"slug": "collatz-lab", "visibility": "reserve"}
+        self.receipt = {"status": "checking", "job_id": "job_demo"}
+
+    def test_desk_preview_local_only_requires_no_login_or_network(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(v3_control, "build_client", side_effect=AssertionError):
+            path = Path(tmp) / "新研究台.json"
+            path.write_text(json.dumps(_sample_spec()), encoding="utf-8-sig")
+            stream = io.StringIO()
+            with redirect_stdout(stream):
+                v3_control.main(["desk", "launch", "--file", str(path), "--local-only"])
+            self.assertTrue(json.loads(stream.getvalue())["local_only"])
+
+    def test_checking_reserve_desk_is_neither_public_nor_published(self):
+        self.client.request.side_effect = [self.desk, self.receipt]
+        res = desks.launch_desk_bundle(self.client, _sample_spec(), verify_live=True)
+        self.assertEqual(res["stage"], "tasks_checking")
+        self.assertNotIn("public_url", res)
+        self.assertFalse(res["tasks_published"])
+        self.assertEqual(res["next_step"], "gb job job_demo --wait")
+        self.assertEqual(self.client.request.call_count, 2)
+
+    def test_verdict_matters_even_when_the_job_completed(self):
+        for state, verdict, expected in (("completed", "accepted", True), ("completed", "rejected", False),
+                                         ("failed", "error", False), ("cancelled", "accepted", False)):
+            with self.subTest(state=state, verdict=verdict):
+                self.client.request.side_effect = [
+                    self.desk, self.receipt, {"state": "running"},
+                    {"state": state, "result": {"verdict": verdict}},
+                ]
+                res = desks.launch_desk_bundle(self.client, _sample_spec(), wait_tasks=True, poll_interval=0)
+                self.assertTrue(res["desk_created"])
+                self.assertEqual(res["ok"], expected)
+                self.assertEqual(res["tasks_published"], expected)
+                self.assertEqual(res["tasks_job"]["state"], state)
+                self.assertEqual(res["tasks_submission"]["job_id"], "job_demo")
+
+    def test_partial_publication_failure_keeps_desk_and_does_not_replay(self):
+        self.client.request.side_effect = [self.desk, v3_control.ApiError(409, "duplicate_task", "already exists")]
+        res = desks.launch_desk_bundle(self.client, _sample_spec())
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["desk_created"])
+        self.assertEqual(res["desk"], self.desk)
+        self.assertEqual(res["code"], "duplicate_task")
+        self.assertIn("gb desk show", res["next_step"])
+        self.assertEqual(self.client.request.call_count, 2)
+
+    def test_job_resume_only_reads_the_existing_id_and_signals_rejection(self):
+        self.client.request.return_value = {"state": "completed", "result": {"verdict": "rejected"}}
+        with (
+            patch.object(v3_control, "build_client", return_value=self.client),
+            redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as exit_code,
+        ):
+            v3_control.main(["job", "job_demo", "--wait"])
+        self.assertEqual(exit_code.exception.code, 2)
+        self.client.request.assert_called_once_with("GET", "/api/v1/jobs/job_demo")
+
+    def test_verifier_requires_the_right_page_and_valid_tasks(self):
+        self.client.request.return_value = {**self.desk, "visibility": "public",
+                                            "title_zh": "测试", "title_en": "Math & Test"}
+        responses = [(200, "text/html", b"site.css wrong page"),
+                     (200, "text/html", b"site.css Math &amp; Test"),
+                     (200, "application/json", b"<html>sorry</html>"),
+                     (200, "application/json", b'{"tasks":[{"desk":"wrong"}]}')]
+        with patch.object(desks, "_http_probe", side_effect=responses):
+            res = desks.verify_desk_live(self.client, "collatz-lab")
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["checks"]["page_en"]["ok"])
+        self.assertFalse(res["checks"]["page_zh"]["ok"])
+        self.assertFalse(res["checks"]["api_overview"]["ok"])
+        self.assertFalse(res["checks"]["api_tasks"]["ok"])
+
+    def test_mismatched_task_desk_fails_before_writes(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(v3_control, "build_client", return_value=self.client):
+            path = Path(tmp) / "tasks.json"
+            path.write_text(json.dumps({"desk": "test", "tasks": [{}]}), encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "different desk"):
+                v3_control.main(["task", "add", "--desk", "other", "--file", str(path)])
+            self.client.request.assert_not_called()
+
+
+class PublicationParityTests(unittest.TestCase):
+    def setUp(self):
+        self.client = MagicMock()
+        self.server = mcp_server.GoldbachMcpServer(self.client)
+        self.task = _sample_spec()["tasks"][0]
+        self.ident = self.task["id"]
+        self.path = f"/api/v1/tasks/{self.ident}"
+
+    def test_visibility_defaults_to_reserve_unless_explicitly_public(self):
+        spec = _sample_spec()
+        spec.pop("tasks")
+        spec.pop("visibility")
+        self.assertEqual(desks.validate_desk_spec_local(spec)["normalized_desk"]["visibility"], "reserve")
+        for visibility in ("reserve", "public"):
+            data = spec if visibility == "reserve" else {**spec, "visibility": "public"}
+            for tool in ("goldbach_create_desk", "goldbach_launch_desk_bundle"):
+                self.client.request.return_value = {"slug": "collatz-lab", "visibility": visibility}
+                if tool == "goldbach_launch_desk_bundle":
+                    data = {**data, "verify_live": False}
+                error, result = self.server.call_tool(tool, data)
+                self.assertFalse(error, result)
+                self.assertEqual(self.client.request.call_args.kwargs["json_body"]["visibility"], visibility)
+
+    def test_mixed_modes_never_silently_ignore_task_fields(self):
+        with patch.object(v3_control, "build_client", return_value=self.client), tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "batch.json"
+            path.write_text(json.dumps({"desk": "collatz-lab", "tasks": [self.task]}), encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "--file"):
+                v3_control.main(["task", "add", "--file", str(path), "--statement", "False"])
+            path.write_text(json.dumps({"dry_run": True, "tasks": [self.task]}), encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "--dry-run"):
+                v3_control.main(["desk", "launch", "--tasks-file", str(path)])
+            self.client.request.assert_not_called()
+
+    def test_desk_invalid_or_unconfirmed_preview_is_not_success(self):
+        spec = _sample_spec()
+        spec.pop("tasks")
+        self.client.request.return_value = {"slug": "collatz-lab", "visibility": "public"}
+        for tool, args in (("goldbach_validate_desk_spec", spec), ("goldbach_create_desk", spec),
+                           ("goldbach_create_desk", {**spec, "dry_run": True})):
+            error, result = self.server.call_tool(tool, args)
+            self.assertTrue(error, result)
+            self.assertEqual(result["error"], "invalid_receipt")
+        self.assertFalse(desks.validate_desk_spec_local({**spec, "dry_run": True})["ok"])
+
+    def test_mcp_rejects_missing_nested_fields_and_ambiguous_write_controls(self):
+        for item in ({}, {"id": self.ident}, {**self.task, "statement": " "}, {**self.task, "desk": "wrong"},
+                     {**self.task, "dry_run": True}, {**self.task, "id": "L-other-case"}):
+            error, result = self.server.call_tool("goldbach_publish_tasks", {"desk": "collatz-lab", "tasks": [item]})
+            self.assertTrue(error, result)
+            self.assertEqual(result["error"], "invalid_arguments")
+        self.client.request.assert_not_called()
+
+    def test_only_confirmed_receipts_report_task_preview_or_publication(self):
+        args = {"desk": "collatz-lab", "tasks": [self.task]}
+        preview = {"ok": True, "dry_run": True, "validated": 1}
+        published = {"status": "published", "tasks": [{"id": self.ident}]}
+        for dry, response, success in (
+            (True, preview, True), (True, published, False), (True, {**preview, "validated": 0}, False),
+            (False, preview, False), (False, published, True), (False, {"status": "checking"}, False),
+            (False, {"status": "checking", "job_id": "job_demo"}, True),
+            (False, {"status": "published", "tasks": [{"id": "L-other"}]}, False),
+        ):
+            self.client.request.return_value = response
+            error, result = self.server.call_tool("goldbach_publish_tasks", {**args, "dry_run": dry})
+            self.assertEqual(not error, success, result)
+            if not success:
+                self.assertEqual(result["error"], "invalid_receipt")
+
+    def test_cli_and_mcp_preserve_omitted_language_with_one_read(self):
+        current = {"id": self.ident, "brief": {"zh": "旧", "en": "old"},
+                   "plain_statement": {"zh": "命题", "en": "previous"}}
+        self.client.request.side_effect = [current, {"id": self.ident}] * 2
+        with patch.object(v3_control, "build_client", return_value=self.client), redirect_stdout(io.StringIO()):
+            v3_control.main(["task", "update", self.ident, "--brief-zh", "新"])
+        self.client.request.assert_called_with("PATCH", self.path, json_body={"brief": {"zh": "新", "en": "old"}})
+        args = {"task_id": self.ident, "brief": {"zh": "新"}, "plain_statement": {"en": "new statement"}}
+        error, result = self.server.call_tool("goldbach_update_task", args)
+        self.assertFalse(error, result)
+        self.client.request.assert_called_with(
+            "PATCH", self.path, json_body={"brief": {"zh": "新", "en": "old"},
+                                          "plain_statement": {"zh": "命题", "en": "new statement"}}
+        )
+        self.assertEqual(self.client.request.call_count, 4)
+        self.assertEqual(args["brief"], {"zh": "新"})
+
+    def test_no_empty_or_unverifiable_updates(self):
+        with patch.object(v3_control, "build_client", return_value=self.client), redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                v3_control.main(["task", "update", self.ident])
+        for tool, args in (("goldbach_update_task", {"task_id": self.ident, "brief": {}}),
+                           ("goldbach_update_desk", {"slug": "collatz-lab"})):
+            error, _ = self.server.call_tool(tool, args)
+            self.assertTrue(error)
+        self.client.request.assert_not_called()
+        self.client.request.return_value = {"id": "L-wrong", "brief": {}}
+        error, _ = self.server.call_tool("goldbach_update_task", {"task_id": self.ident, "brief": {"zh": "新"}})
+        self.assertTrue(error)
+        self.client.request.assert_called_once_with("GET", self.path)
+
+
 class McpServerTests(unittest.TestCase):
+    def test_input_schema_drives_dispatch_before_writes(self):
+        client = MagicMock()
+        server = mcp_server.GoldbachMcpServer(client)
+        examples = [
+            ("goldbach_publish_tasks", {"desk": "test", "tasks": [{}], "dryRun": True}),
+            ("goldbach_publish_tasks", {"desk": "test", "tasks": [{}], "dry_run": "false"}),
+            ("goldbach_publish_tasks", {"desk": "test", "tasks": ["wrong type"]}),
+            ("goldbach_update_task", {"task_id": "L-x", "points_base": True}),
+            ("goldbach_launch_desk_bundle", _sample_spec(skip_lean_check=1)),
+            ("goldbach_create_desk", _sample_spec()),
+            ("goldbach_set_desk_visibility", {"slug": "test", "visibility": "typo"}),
+            ("goldbach_set_desk_visibility", {"visibility": "public"}),
+            ("goldbach_update_desk", []),
+        ]
+        for name, args in examples:
+            with self.subTest(name=name, args=args):
+                failed, err = server.call_tool(name, args)
+                self.assertTrue(failed)
+                self.assertEqual(err["error"], "invalid_arguments")
+                if name == "goldbach_create_desk":
+                    self.assertIn("goldbach_launch_desk_bundle", err["message"])
+        client.request.assert_not_called()
+
+    def test_unacknowledgeable_calls_never_write(self):
+        client = MagicMock()
+        server = mcp_server.GoldbachMcpServer(client)
+        msg = {"jsonrpc": "2.0", "method": "tools/call", "params": {
+            "name": "goldbach_set_desk_visibility", "arguments": {"slug": "sample", "visibility": "public"},
+        }}
+        self.assertIsNone(server.handle_message(msg))
+        self.assertIn("error", server.handle_message({**msg, "id": 1, "jsonrpc": "1.0"}))
+        self.assertIn("error", server.handle_message({**msg, "id": 2, "params": "broken"}))
+        client.request.assert_not_called()
+
+    def test_all_tools_disclose_read_only_status_and_newer_protocol(self):
+        server = mcp_server.GoldbachMcpServer(MagicMock())
+        message = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}
+        self.assertEqual(server.handle_message(message)["result"]["protocolVersion"], "2025-11-25")
+        hints = {t["name"]: t["annotations"]["readOnlyHint"] for t in mcp_server.TOOLS}
+        self.assertEqual(len(hints), len(mcp_server.TOOLS))
+        self.assertTrue(hints["goldbach_validate_desk_spec"])
+        self.assertFalse(hints["goldbach_launch_desk_bundle"])
+        self.assertFalse(hints["goldbach_submit_task_exchange"])
+
     def _run_stdio(self, server: mcp_server.GoldbachMcpServer, messages: list[dict]) -> list[dict]:
         raw_in = "\n".join(json.dumps(m) for m in messages) + "\n"
         out = io.StringIO()
@@ -280,7 +509,7 @@ class McpServerTests(unittest.TestCase):
                 return 200, "text/html; charset=utf-8", '<link href="../../site.css"><h1>考拉兹研究台</h1>'.encode("utf-8")
             if "lang=en" in path:
                 return 200, "text/html; charset=utf-8", b'<link href="../../site.css"><h1>Collatz Research Desk</h1>'
-            return 200, "application/json", b'{"ok":true}'
+            return 200, "application/json", b'{"tasks":[]}'
 
         with patch("goldbach_cli.desks._http_probe", side_effect=fake_probe):
             is_err, payload = server.call_tool("goldbach_verify_desk_live", {"slug": "collatz-lab"})
@@ -295,7 +524,9 @@ class McpServerTests(unittest.TestCase):
         fake_client.unix_socket = ""
         fake_client.request.side_effect = v3_control.ApiError(403, "forbidden", "token lacks required scope 'publish'")
         server = mcp_server.GoldbachMcpServer(fake_client)
-        is_err, payload = server.call_tool("goldbach_create_desk", _sample_spec())
+        spec = _sample_spec()
+        spec.pop("tasks")
+        is_err, payload = server.call_tool("goldbach_create_desk", spec)
         self.assertTrue(is_err)
         self.assertEqual(payload["status"], 403)
         self.assertEqual(payload["error"], "forbidden")

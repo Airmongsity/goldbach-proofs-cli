@@ -14,19 +14,18 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import sys
 from typing import Any, TextIO
 from urllib.parse import quote, urlsplit
 
 from . import __version__
+from .config import utf8_stdio
 from .desks import launch_desk_bundle, validate_desk_spec_local, verify_desk_live
-from .http_auth import load_latest_cached_contributor_pass
-from .v3_control import ApiError, Client, DEFAULT_URL, build_client
+from .v3_control import ApiError, Client, DEFAULT_URL, build_client, publish_task_batch, update_task_metadata
 
-SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
-DEFAULT_PROTOCOL_VERSION = "2024-11-05"
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+DEFAULT_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
 AGENT_EXCHANGE_SUMMARY_MAX_CHARS = 100
 AGENT_EXCHANGE_MAX_ENTRIES_PER_TASK = 100
 _GITHUB_OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
@@ -130,12 +129,9 @@ def build_mcp_client(
     unix_socket: str | None = None,
     contributor_pass: str | None = None,
 ) -> Client:
-    client = build_client(argparse.Namespace(url=url, token=token, unix_socket=unix_socket))
-    if not client.token:
-        cpass = (contributor_pass or "").strip() or load_latest_cached_contributor_pass()
-        if cpass:
-            client.contributor_pass = cpass
-    return client
+    return build_client(argparse.Namespace(
+        url=url, token=token, unix_socket=unix_socket, contributor_pass=contributor_pass,
+    ))
 
 
 TOOLS: list[dict[str, Any]] = [
@@ -790,6 +786,76 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+_READ_ONLY = {
+    "goldbach_whoami", "goldbach_get_policy", "goldbach_list_desks", "goldbach_get_desk",
+    "goldbach_validate_desk_spec", "goldbach_list_tasks", "goldbach_get_task",
+    "goldbach_exchange_status", "goldbach_list_task_exchange", "goldbach_get_job",
+    "goldbach_verify_desk_live", "goldbach_list_hard_flags", "goldbach_get_hard_flag",
+    "goldbach_list_revoked_hard_flag_permissions",
+}
+_TOOL_SCHEMAS = {tool["name"]: tool["inputSchema"] for tool in TOOLS}
+for _tool in TOOLS:
+    _tool["annotations"] = {"readOnlyHint": _tool["name"] in _READ_ONLY}
+
+
+def _check_value(key, value, spec):
+    """Check the subset of JSON Schema used by this server before dispatch."""
+    expected = spec.get("type")
+    types = {"boolean": bool, "integer": int, "string": str, "object": dict, "array": list}
+    if expected in types and type(value) is not types[expected]:
+        return f"{key} must be a JSON {expected}"
+    if "enum" in spec and value not in spec["enum"]:
+        return f"{key} must be one of {spec['enum']}"
+    if expected == "integer":
+        if value < spec.get("minimum", value) or value > spec.get("maximum", value):
+            return f"{key} is outside the allowed range"
+    if expected == "string":
+        if not spec.get("minLength", 0) <= len(value) <= spec.get("maxLength", len(value)):
+            return f"{key} must be {spec.get('minLength', 0)}..{spec.get('maxLength')} characters"
+    if expected == "array":
+        if not spec.get("minItems", 0) <= len(value) <= spec.get("maxItems", len(value)):
+            return f"{key} has an invalid number of items"
+        for index, child in enumerate(value):
+            message = _check_value(f"{key}[{index}]", child, spec.get("items", {}))
+            if message:
+                return message
+    if expected == "object":
+        for name in spec.get("required", ()):
+            if name not in value or (isinstance(value[name], str) and not value[name].strip()):
+                return f"{key}.{name} is required"
+        for name, child in spec.get("properties", {}).items():
+            if name in value:
+                message = _check_value(f"{key}.{name}", value[name], child)
+                if message:
+                    return message
+    return None
+
+
+def _validate_tool_args(name, args):
+    if not isinstance(name, str) or name not in _TOOL_SCHEMAS:
+        return {"error": "unknown_tool", "message": f"unknown tool: {name!r}"}
+    if not isinstance(args, dict):
+        return {"error": "invalid_arguments", "message": "arguments must be a JSON object"}
+    schema = _TOOL_SCHEMAS[name]
+    props = schema["properties"]
+    unexpected = args.keys() - props.keys()
+    if unexpected:
+        hint = " Use goldbach_launch_desk_bundle for initial tasks." if (
+            name == "goldbach_create_desk" and "tasks" in unexpected
+        ) else ""
+        return {"error": "invalid_arguments",
+                "message": f"Unknown fields for {name}: {', '.join(sorted(map(str, unexpected)))}.{hint}"}
+    for key in schema.get("required", []):
+        if key not in args or (isinstance(args[key], str) and not args[key].strip()):
+            return {"error": "invalid_arguments", "message": f"{key} is required"}
+    for key, value in args.items():
+        message = _check_value(key, value, props[key])
+        if message:
+            code = {"reason_short": "invalid_hard_flag_reason", "summary": "invalid_summary"}.get(key)
+            return {"error": code or "invalid_arguments", "message": message}
+    return None
+
+
 class GoldbachMcpServer:
     """Pure-stdlib MCP JSON-RPC 2.0 server wrapping the Goldbach v3 control plane."""
 
@@ -797,7 +863,11 @@ class GoldbachMcpServer:
         self.client = client
 
     def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> tuple[bool, Any]:
-        args = dict(arguments or {})
+        args = arguments if arguments is not None else {}
+        invalid = _validate_tool_args(name, args)
+        if invalid:
+            return True, invalid
+        args = dict(args)
         try:
             if name == "goldbach_whoami":
                 if not getattr(self.client, "token", "") and getattr(self.client, "contributor_pass", ""):
@@ -862,11 +932,9 @@ class GoldbachMcpServer:
                     params={"dry_run": "1"},
                     json_body=local["normalized_desk"],
                 )
-                return False, {
-                    "ok": True,
-                    "local": local,
-                    "server_dry_run": server_res,
-                }
+                if server_res.get("ok") is not True or server_res.get("dry_run") is not True:
+                    return True, {"error": "invalid_receipt", "message": "Desk dry-run was not confirmed."}
+                return False, {"ok": True, "local": local, "server_dry_run": server_res}
 
             if name == "goldbach_create_desk":
                 dry_run = bool(args.pop("dry_run", False))
@@ -879,12 +947,20 @@ class GoldbachMcpServer:
                     params={"dry_run": "1"} if dry_run else None,
                     json_body=local["normalized_desk"],
                 )
+                expected = local["normalized_desk"]
+                if dry_run:
+                    confirmed = res.get("ok") is True and res.get("dry_run") is True
+                else:
+                    confirmed = res.get("slug") == expected["slug"] and res.get("visibility") == expected["visibility"]
+                if not confirmed:
+                    return True, {"error": "invalid_receipt", "message": "Inspect the desk before retrying.",
+                                  "slug": expected["slug"]}
                 return False, res
 
             if name == "goldbach_update_desk":
                 slug = str(args.pop("slug", "") or "").strip()
-                if not slug:
-                    return True, {"error": "invalid_arguments", "message": "slug is required"}
+                if not slug or not args:
+                    return True, {"error": "invalid_arguments", "message": "slug and an update field are required"}
                 res = self.client.request("PATCH", f"/api/v1/desks/{slug}", json_body=args)
                 return False, res
 
@@ -921,14 +997,9 @@ class GoldbachMcpServer:
                 tasks = args.get("tasks")
                 if not desk or not isinstance(tasks, list) or not tasks:
                     return True, {"error": "invalid_arguments", "message": "desk and non-empty tasks list are required"}
-                res = self.client.request(
-                    "POST",
-                    "/api/v1/tasks",
-                    params={
-                        "dry_run": "1" if args.get("dry_run") else "",
-                        "skip_lean_check": "1" if args.get("skip_lean_check") else "",
-                    },
-                    json_body={"desk": desk, "tasks": tasks},
+                res = publish_task_batch(
+                    self.client, {"desk": desk, "tasks": tasks},
+                    dry_run=args.get("dry_run", False), skip_lean_check=args.get("skip_lean_check", False),
                 )
                 return False, res
 
@@ -936,7 +1007,7 @@ class GoldbachMcpServer:
                 task_id = str(args.pop("task_id", "") or "").strip()
                 if not task_id or not args:
                     return True, {"error": "invalid_arguments", "message": "task_id and at least one field are required"}
-                res = self.client.request("PATCH", f"/api/v1/tasks/{task_id}", json_body=args)
+                res = update_task_metadata(self.client, task_id, args)
                 return False, res
 
             if name == "goldbach_launch_desk_bundle":
@@ -1165,7 +1236,9 @@ class GoldbachMcpServer:
             return True, {"error": "internal_error", "message": str(exc)}
 
     def handle_message(self, msg: Any) -> dict[str, Any] | None:
-        if not isinstance(msg, dict):
+        if (not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0"
+                or not isinstance(msg.get("method"), str)
+                or ("id" in msg and type(msg["id"]) not in (str, int))):
             return {
                 "jsonrpc": "2.0",
                 "id": None,
@@ -1173,11 +1246,14 @@ class GoldbachMcpServer:
             }
         req_id = msg.get("id")
         method = msg.get("method")
-        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-
-        # Notifications have no id and must not receive a JSON-RPC response.
-        if req_id is None and isinstance(method, str) and method.startswith("notifications/"):
+        # An ID-less tools/call is not an actionable request. Never perform a
+        # mutation when the host cannot receive the outcome.
+        if req_id is None:
             return None
+        params = msg.get("params", {})
+        if not isinstance(params, dict):
+            return {"jsonrpc": "2.0", "id": req_id,
+                    "error": {"code": -32602, "message": "params must be an object"}}
 
         if method == "initialize":
             client_proto = str(params.get("protocolVersion") or "")
@@ -1219,8 +1295,6 @@ class GoldbachMcpServer:
                 },
             }
 
-        if req_id is None:
-            return None
         return {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -1250,15 +1324,25 @@ class GoldbachMcpServer:
 
 
 def main(argv: list[str] | None = None, *, prog: str = "goldbach-mcp") -> None:
+    utf8_stdio(read_stdin=True)
     parser = argparse.ArgumentParser(
         prog=prog,
         description="Local stdio MCP server for Goldbach research desk launching & task publishing",
     )
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--url", help=f"Server URL (default: {DEFAULT_URL} or GB_URL)")
     parser.add_argument("--token", help="Bearer API token (or GB_TOKEN)")
     parser.add_argument("--contributor-pass", help="CLI contributor pass X-Goldbach-Auth (or GOLDBACH_AUTH_PASS / cached auth)")
     parser.add_argument("--unix-socket", help="Optional Unix domain socket path on server host")
+    inspect = parser.add_mutually_exclusive_group()
+    inspect.add_argument("--list-tools", action="store_true", help="print all MCP tools as JSON and exit")
+    inspect.add_argument("--tool", metavar="NAME", choices=sorted(_TOOL_SCHEMAS),
+                         help="print one tool's description, input schema and annotations without calling it")
     args = parser.parse_args(argv)
+    if args.list_tools or args.tool:
+        data = next(t for t in TOOLS if t["name"] == args.tool) if args.tool else {"tools": TOOLS}
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
     client = build_mcp_client(
         url=args.url,
         token=args.token,

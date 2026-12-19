@@ -9,7 +9,7 @@ import time
 import urllib.error
 import urllib.request
 
-from desk_auth import get_token, retry_delay
+from desk_auth import reader_headers, retry_delay
 from desk_response import read_text
 from mols_workflow import register, transition, TERMINAL
 from mols_release_gate import checked_file, split, time_at, unique
@@ -35,14 +35,7 @@ def http_get_json(base_url: str, path: str, retries: int = 5) -> tuple[int, dict
         "Accept-Encoding": "gzip",
         "User-Agent": "goldbach-desk-watch/1.0 (read-only)",
     }
-    if path.startswith("/api/v1/tasks"):
-        tok = get_token(verbose=False)
-        if tok:
-            headers["Authorization"] = f"Bearer {tok}"
-        else:
-            cpass = os.environ.get("GOLDBACH_AUTH_PASS", "").strip()
-            if cpass:
-                headers["X-Goldbach-Auth"] = cpass
+    headers.update(reader_headers(base_url, path))
     delay = 5.0
     for attempt in range(retries):
         req = urllib.request.Request(url, headers=headers, method="GET")
@@ -51,7 +44,8 @@ def http_get_json(base_url: str, path: str, retries: int = 5) -> tuple[int, dict
                 raw = read_text(resp)
                 return resp.status, json.loads(raw) if raw.strip() else {}
         except urllib.error.HTTPError as e:
-            raw = read_text(e)
+            with e:
+                raw = read_text(e)
             if e.code in (429, 502, 503, 504) and attempt + 1 < retries:
                 time.sleep(retry_delay(e.headers, delay))
                 delay *= 2
@@ -89,13 +83,14 @@ def fetch_all_desk_tasks(base_url: str, slug: str) -> tuple[int, list[dict]]:
             return -2, []
         for item in batch:
             tid = item.get("id") if isinstance(item, dict) else None
-            if not isinstance(tid, str) or not tid or tid in seen:
+            if (not isinstance(tid, str) or not tid or tid in seen
+                    or item.get("desk", slug) != slug):
                 return -2, []
             seen.add(tid)
             all_tasks.append(item)
         if len(all_tasks) == total:
             return 200, all_tasks
-        if not batch or len(batch) < limit or len(all_tasks) > total:
+        if not batch or len(all_tasks) > total:
             return -2, []
         offset += len(batch)
         time.sleep(0.8)
@@ -153,7 +148,9 @@ def evaluate_desk(base_url: str, desk_cfg: dict, prev_desk_state: dict,
     time.sleep(2.5)
     code_tasks, live_tasks = fetch_all_desk_tasks(base_url, slug)
     if code_tasks != 200:
-        raise RuntimeError(f"GET /api/v1/tasks?desk={slug} failed: HTTP {code_tasks}")
+        hint = (" Check GOLDBACH_BASE against base_url, and set GOLDBACH_TOKEN or GOLDBACH_AUTH_PASS."
+                if code_tasks in (401, 403) else "")
+        raise RuntimeError(f"GET /api/v1/tasks?desk={slug} failed: HTTP {code_tasks}.{hint}")
 
     curr_map = compact_task_map(live_tasks)
     prev_map = prev_desk_state.get("tasks", {})
@@ -177,7 +174,7 @@ def evaluate_desk(base_url: str, desk_cfg: dict, prev_desk_state: dict,
         watched.add(parent["id"])
         if parent["state"] == "PARENT_OPEN":
             prior = prev_desk_state.get("parent_target") or {}
-            if prior.get("entry") and all(prior.get(k) == value for k, value in parent.items()):
+            if (prior.get("entry") or {}).get("discovery") and all(prior.get(k) == value for k, value in parent.items()):
                 parent["entry"] = prior["entry"]
             else:
                 def public_read(path):
@@ -185,7 +182,7 @@ def evaluate_desk(base_url: str, desk_cfg: dict, prev_desk_state: dict,
                     if code != 200:
                         raise RuntimeError(f"parent discovery failed: HTTP {code} on {path}")
                     return data
-                parent["entry"] = verify_entry(targets[0], base_url, public_read)
+                parent["entry"] = verify_entry(targets[0], base_url, public_read, live_tasks)
     elif prev_desk_state.get("parent_target"):
         raise ValueError("parent binding removed from an already monitored desk")
 
@@ -659,6 +656,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    from desk_response import utf8_output
+
+    utf8_output()
     try:
         sys.exit(main())
     except Exception as exc:

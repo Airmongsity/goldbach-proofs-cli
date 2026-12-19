@@ -172,7 +172,7 @@ class Release(unittest.TestCase):
             goal = task["statement"]
             declaration = f"theorem Synthetic :\n  ({goal}) := by\n  sorry\n"
             other = declaration.replace(goal, "by exact False")
-            def attach(content):
+            def attach(content, checks=checks, doc=doc, body=body):
                 self.attach_stub(checks, content, content.count("-- @@ ") or 1)
                 self.save(doc, body)
 

@@ -17,7 +17,7 @@ import os
 import subprocess
 import sys
 import time
-from typing import Callable
+from collections.abc import Callable
 
 from . import config
 from .config import _RETRYABLE_STATUS, infer_problem_for_gap, save, user_display_report_store_path
@@ -413,15 +413,16 @@ def run_heartbeat_loop(
     auth_pass_fn: Callable[[], str],
     interval: int = DEFAULT_HEARTBEAT_INTERVAL,
     worker_argv: list[str] | None = None,
+    replace_lease_id: int | None = None,
     auto_replace: bool = True,
     max_ticks: int | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> int:
     """Keep a display report alive with automatic recovery across transient outages and 410s."""
     cadence = max(MIN_HEARTBEAT_INTERVAL, min(MAX_HEARTBEAT_INTERVAL, int(interval)))
+    auth_pass = auth_pass_fn()
     worker = subprocess.Popen(worker_argv) if worker_argv else None
     emit_stdout = worker is None
-    auth_pass = auth_pass_fn()
     current_lease_id: int | None = None
     consecutive_errors = 0
     ticks = 0
@@ -451,7 +452,9 @@ def run_heartbeat_loop(
                         handle=handle,
                         auth_pass=auth_pass,
                         auto_replace=auto_replace,
+                        replace_lease_id=replace_lease_id,
                     )
+                    replace_lease_id = None
                 else:
                     res = renew_task_report(
                         current_lease_id,

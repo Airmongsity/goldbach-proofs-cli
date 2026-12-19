@@ -181,6 +181,35 @@ class LeckPreflightTests(unittest.TestCase):
                 ],
             )
 
+    def test_prepared_paths_follow_package_symlinks_in_discovery_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            project = root / "project"
+            lib = project / ".lake/build/lib/lean"
+            (lib / "ResearchSupport").mkdir(parents=True)
+            (lib / "ResearchSupport/Defs.olean").write_bytes(b"defs")
+            (lib / "Example.olean").write_bytes(b"module")
+            (project / "Example.lean").write_text("import Mathlib\n", encoding="utf-8")
+            pkgs = project / ".lake/packages"
+            pkgs.mkdir()
+            # The target names sort in reverse order to the package aliases.
+            targets = [root / "z", root / "a"]
+            for alias, target in zip(("first", "second"), targets):
+                (target / ".lake/build/lib/lean").mkdir(parents=True)
+                try:
+                    (pkgs / alias).symlink_to(target, target_is_directory=True)
+                except OSError as exc:
+                    self.skipTest(f"directory symlinks unavailable: {exc}")
+            dirs = [lib, *(p / ".lake/build/lib/lean" for p in targets)]
+            (dirs[1] / "Mathlib.olean").write_bytes(b"mathlib")
+            built = leck_preflight.build_prepared_manifest(project, "Example")
+            self.assertIsNotNone(built)
+            assert built is not None
+            manifest, olean_dirs, missing = built
+            self.assertEqual(missing, [])
+            self.assertEqual(olean_dirs, dirs)
+            self.assertEqual(manifest["baseline"]["search_path"], list(map(str, dirs)))
+
     def test_run_leck_preflight_enforces_axiom_allowlist(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             lean_dir = Path(tmp) / "lean"
@@ -232,7 +261,10 @@ class LeckPreflightTests(unittest.TestCase):
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(src_bytes)
 
-            live_resp = (200, {"gap": {"statement": "True", "claims_closed": 12}})
+            live_resp = {"kind": "prove", "gap": {
+                "id": "L-goldbach-cut-43eedbd602c52072bc2f63c4", "statement": "True",
+                "module": "Conjectures.Cuts.Task43eedbd602c52072bc2f63c4", "file": entry,
+            }}
             fake_leck_out = {
                 "ok": True,
                 "verdict": "ACCEPTED",
@@ -247,7 +279,7 @@ class LeckPreflightTests(unittest.TestCase):
             }
             buf = io.StringIO()
             with (
-                patch("goldbach_cli.archive_submit._http_json", return_value=live_resp),
+                patch("goldbach_cli.archive_submit.desk", return_value=live_resp),
                 patch.object(leck_preflight, "run_leck_preflight", return_value=fake_leck_out) as mock_run,
                 patch("sys.argv", [
                     "goldbach_cli.py",
