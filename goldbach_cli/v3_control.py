@@ -570,6 +570,8 @@ def cmd_whoami(args: argparse.Namespace) -> None:
 
 
 def cmd_tasks(args: argparse.Namespace) -> None:
+    if not 1 <= args.limit <= 200 or args.offset < 0:
+        raise SystemExit("Use --limit 1..200 and --offset >= 0. For a specific task run v3 show ID.")
     client = build_client(args)
     use_summary = bool(getattr(args, "summary", False))
     if args.limit > MAX_FULL_TASK_LIST_LIMIT and not use_summary:
@@ -590,19 +592,28 @@ def cmd_tasks(args: argparse.Namespace) -> None:
     if use_summary:
         params["summary"] = "1"
     res = client.request("GET", "/api/v1/tasks", params=params)
+    if (not isinstance(res.get("tasks"), list) or type(res.get("total")) is not int or res["total"] < 0
+            or not all(isinstance(t, dict) and isinstance(t.get("id"), str) and t["id"]
+                       and isinstance(t.get("desk"), str) and (not args.desk or t["desk"] == args.desk)
+                       for t in res["tasks"])):
+        raise SystemExit("Unexpected v3 task list. Check the --desk filter and selected server.")
     if args.json:
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return
     print(f"Tasks: {len(res['tasks'])} / {res['total']} (desk={args.desk or 'all'}, status={args.status})")
     for t in res["tasks"]:
-        zh = (t.get("plain_statement") or {}).get("zh") or (t.get("plain_statement") or {}).get("en") or ""
-        snippet = zh.replace("\n", " ")[:72]
+        plain = t.get("plain_statement")
+        zh = (plain.get("zh") or plain.get("en") or "") if isinstance(plain, dict) else ""
+        snippet = str(zh).replace("\n", " ")[:72]
         hf = t.get("hard_flag")
         hf_tag = ""
         if isinstance(hf, dict):
             state_lbl = "超难题|待审核" if hf.get("pending_review") else "超难题"
             hf_tag = f"  [{state_lbl}: {hf.get('reason_short', '')} (@{hf.get('flagged_by', '')} · {hf.get('model', '')})]"
-        print(f"  {t['id']:42s} [{t['desk']:10s}] {t['points']:4d}pt  {t['readiness']:15s}  {snippet}{hf_tag}")
+        points = str(t.get("points", "?"))
+        readiness = str(t.get("readiness", "unknown"))
+        challenge = " [challenge_only]" if t.get("challenge_only") else ""
+        print(f"  {t['id']:42s} [{t['desk']:10s}] {points:>4s}pt  {readiness:15s}  {snippet}{hf_tag}{challenge}")
 
 
 def cmd_show(args: argparse.Namespace) -> None:
@@ -1301,11 +1312,12 @@ def build_parser(*, prog: str = "gb") -> argparse.ArgumentParser:
     p_tasks = sub.add_parser("tasks", help="List tasks")
     p_tasks.add_argument("--desk", default="")
     p_tasks.add_argument("--status", default="open", choices=["open", "proved", "refuted", "closed", "all"])
-    p_tasks.add_argument("--ready", action="store_true")
+    p_tasks.add_argument("--ready", "--ready-only", action="store_true")
     p_tasks.add_argument("-q", "--query", default="")
     p_tasks.add_argument("--limit", type=int, default=30)
     p_tasks.add_argument("--offset", type=int, default=0)
-    p_tasks.add_argument("--summary", action="store_true", help="Fetch lightweight summary fields only (required when --limit > 50)")
+    p_tasks.add_argument("--summary", "--compact", action="store_true",
+                         help="Summary rows omit challenge flags and full statements. Enabled above 50 rows.")
     p_tasks.add_argument("--json", action="store_true")
     p_tasks.set_defaults(func=cmd_tasks)
 

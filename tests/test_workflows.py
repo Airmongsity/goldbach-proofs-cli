@@ -90,6 +90,7 @@ class HeartbeatCommands(unittest.TestCase):
                 ("submit", "proof.zip", "--status", "--v3-token", "test"),
                 ("submit", "proof.zip", "--gap", "../demo"),
                 ("submit-gap", "proof.zip", "--problem", "../demo"),
+                ("submit", "proof.zip", "--problem", "erdos", "--desk", "goldbach"),
                 ("submit-gap",),
                 ("submit", "proof.zip", "--v3-token", "test", "--handle", "alice"),
                 ("submit", "proof.zip", "--v3-token", "test", "--replace"),
@@ -131,6 +132,19 @@ class TaskCommands(unittest.TestCase):
             self.assertTrue(all("summary" not in c.kwargs["params"] for c in req.call_args_list))
             self.assertFalse(res["has_more"])
 
+    def test_filtered_shortlist_does_not_page_one_challenge_at_a_time(self):
+        with patch.object(v3_control, "build_client") as client:
+            req = client.return_value.request
+            req.side_effect = [
+                {"total": 51, "tasks": [{**GAP, "challenge_only": True}]},
+                {"total": 51, "tasks": [{**GAP, "id": f"L-erdos-{i}", "challenge_only": i < 48}
+                                        for i in range(50)]},
+            ]
+            output = json.loads(invoke("tasks", "--desk", "erdos", "--limit", "1"))
+            self.assertEqual([t["id"] for t in output["tasks"]], ["L-erdos-48"])
+            self.assertTrue(output["has_more"])
+            self.assertEqual([c.kwargs["params"]["limit"] for c in req.call_args_list], [1, 50])
+
     def test_full_statement_uses_small_pages_and_allows_explicit_challenges(self):
         with patch.object(v3_control, "build_client") as client:
             req = client.return_value.request
@@ -143,6 +157,25 @@ class TaskCommands(unittest.TestCase):
             self.assertEqual(res["tasks"], [])
             self.assertEqual(res["available"], 0)
             self.assertEqual(res["total"], 1)
+
+    def test_non_open_rows_are_excluded_and_desk_mismatches_are_visible(self):
+        with patch.object(v3_control, "build_client") as client:
+            req = client.return_value.request
+            req.return_value = {"total": 1, "tasks": [{**GAP, "status": "proved"}]}
+            self.assertEqual(catalogue.list_tasks("erdos", 1)["available"], 0)
+            req.return_value = {"total": 1, "tasks": [{**GAP, "desk": "elsewhere"}]}
+            with self.assertRaisesRegex(ValueError, "desk"):
+                catalogue.list_tasks("erdos", 1)
+            with self.assertRaisesRegex(SystemExit, "task list"):
+                invoke("v3", "tasks", "--desk", "erdos", "--json")
+            req.return_value = {"total": 1, "tasks": [{**GAP, "desk": "erdos", "challenge_only": True}]}
+            self.assertIn("[challenge_only]", invoke("v3", "tasks", "--desk", "erdos", "--ready-only"))
+            self.assertEqual(req.call_args.kwargs["params"]["ready_only"], "1")
+            req.reset_mock()
+            for raw in ("0", "201"):
+                with self.assertRaisesRegex(SystemExit, "limit"):
+                    invoke("v3", "tasks", "--limit", raw)
+            req.assert_not_called()
 
     def test_shrinking_queue_does_not_request_nonexistent_pages(self):
         with patch.object(v3_control, "build_client") as client:
@@ -168,6 +201,23 @@ class TaskCommands(unittest.TestCase):
 
 
 class PrepareCommands(unittest.TestCase):
+    def test_unknown_desk_uses_one_task_detail_read_then_the_correct_desk(self):
+        ident = "L-example-123-some-long-name"
+        with tempfile.TemporaryDirectory() as tmp, working_directory(tmp), (
+            patch.object(v3_control, "build_client")
+        ) as build, patch.object(catalogue, "desk", return_value={"gap": {**GAP, "id": ident}, "kind": "prove"}) as rpc:
+            client = build.return_value
+            client.request.return_value = {"id": ident, "desk": "example-123"}
+            invoke("prepare", ident)
+            client.request.assert_called_once_with("GET", "/api/v1/tasks/" + ident)
+            self.assertEqual(rpc.call_args.kwargs["problem"], "example-123")
+            invoke("prepare", ident, "--desk", "example-123")
+            client.request.assert_called_once()
+            client.request.return_value = {"id": ident, "desk": "../wrong"}
+            with self.assertRaisesRegex(SystemExit, "--problem DESK"):
+                invoke("prepare", ident)
+            self.assertEqual(rpc.call_count, 2)
+
     def test_prepare_from_empty_directory_without_git_or_gh(self):
         with (
             tempfile.TemporaryDirectory() as tmp,
@@ -338,7 +388,8 @@ class PathSubmissionCommands(unittest.TestCase):
         self.assertIn("'"+str(self.proof)+"'", command)
         self.proof.unlink()
         with patch.object(archive_submit, "desk", return_value={"state": "received"}) as req:
-            self.assertEqual(json.loads(invoke(*self.args, "--status"))["state"], "received")
+            with patch.object(v3_control, "build_client", side_effect=AssertionError("no catalogue lookup")):
+                self.assertEqual(json.loads(invoke(*self.args[:-2], "--status"))["state"], "received")
             self.assertEqual(req.call_args.kwargs["problem"], "erdos")
             with self.assertRaisesRegex(SystemExit, "problem"):
                 invoke(*self.args[:-1], "goldbach", "--cancel")

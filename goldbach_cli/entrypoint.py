@@ -43,6 +43,7 @@ from .catalogue import (
     direct_receipt,
     list_tasks,
     prepared_task,
+    resolve_task_problem,
     template_text,
 )
 from .review import parse_review_target, read_reviews, review
@@ -86,6 +87,14 @@ def _heartbeat_auth(problem, handle):
         return value
 
     return get_pass
+
+
+class _ProblemOption(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, "_explicit_problem", values) != values:
+            parser.error("--problem and --desk must select a single research desk")
+        namespace._explicit_problem = values
+        setattr(namespace, self.dest, values)
 
 
 def _submission_agent(parser, args):
@@ -136,13 +145,13 @@ def main():
     modes = parser.add_subparsers(dest="action", required=True)
     register_commands(modes)
     auth = modes.add_parser("auth", help="authorize the current GitHub CLI account for submissions")
-    auth.add_argument("--problem", default="goldbach", help="problem desk slug, default goldbach")
+    auth.add_argument("--problem", "--desk", action=_ProblemOption, default="goldbach", help="problem desk slug, default goldbach")
     auth.add_argument("--refresh", action="store_true", help="request a new pass even if the cached pass has not expired")
     request = modes.add_parser("claim", help="claim a lemma and create its dedicated branch")
     request.add_argument("gap", nargs="?")
     request.add_argument("--candidates", nargs="+", metavar="ID")
     request.add_argument("--kind", choices=("prove", "cut", "refute"), default="prove")
-    request.add_argument("--problem", help="problem slug, e.g. no-three-in-line")
+    request.add_argument("--problem", "--desk", action=_ProblemOption, help="problem slug, e.g. no-three-in-line")
     prepare = modes.add_parser("prepare", help="read a task's file, frozen target and Lean template")
     prepare.add_argument("gap")
     prepare.add_argument("--out", type=Path, metavar="FILE_OR_DIR",
@@ -168,9 +177,9 @@ def main():
     heartbeat_cmd.add_argument("--interval", type=int, default=DEFAULT_HEARTBEAT_INTERVAL, help="renew interval in seconds (default: 60)")
     heartbeat_cmd.add_argument("--no-replace", action="store_true", help="fail instead of auto-switching if already reporting another task")
     for sub in (prepare, report, renew, heartbeat_cmd):
-        sub.add_argument("--problem", help="research desk slug")
+        sub.add_argument("--problem", "--desk", action=_ProblemOption, help="research desk slug")
     listing = modes.add_parser("tasks", help="list open tasks with a contributor pass or v3 token, without claiming")
-    listing.add_argument("--problem", default="goldbach", help="problem slug, e.g. twin-primes")
+    listing.add_argument("--problem", "--desk", action=_ProblemOption, default="goldbach", help="problem slug, e.g. twin-primes")
     listing.add_argument("--limit", type=int, default=20)
     listing.add_argument("--ready-only", action="store_true",
                          help="only include DAG-ready tasks whose prerequisites are all proved")
@@ -182,7 +191,7 @@ def main():
     listing_view.add_argument("--full-statement", action="store_true",
                          help="keep full task fields and Lean statements even above 50 results")
     catalogue = modes.add_parser("catalogue-status", help="read public proof and assignment status using a cached manifest")
-    catalogue.add_argument("--problem", default="goldbach")
+    catalogue.add_argument("--problem", "--desk", action=_ProblemOption, default="goldbach")
     modes.add_parser("open-pr", help="open a legacy route-labelled proof PR after pushing the branch")
     modes.add_parser("beat", help="renew the current lease")
     workbench = modes.add_parser("workbench", help="report a live research worker for this checkout")
@@ -205,7 +214,7 @@ def main():
     release.add_argument("reason", nargs="?", default="abandoned")
     release.add_argument("--recover", action="store_true",
                          help="verify GitHub ownership via a temporary Gist to release orphaned unsubmitted leases")
-    release.add_argument("--problem", help="problem slug when using --recover")
+    release.add_argument("--problem", "--desk", action=_ProblemOption, help="problem slug when using --recover")
     release.add_argument("--gap", help="specific lemma ID when using --recover")
     release.add_argument("--kind", choices=("prove", "cut", "refute"), help="lease kind filter when using --recover")
     release.add_argument("--all", dest="release_all", action="store_true",
@@ -219,7 +228,7 @@ def main():
     models_cmd.add_argument("--providers", action="store_true", help="list recognized model providers")
     models_cmd.add_argument("--offset", type=int, default=0, help="pagination offset (default 0)")
     models_cmd.add_argument("--limit", type=int, default=30, help="max models per page, 1–100 (default 30)")
-    models_cmd.add_argument("--problem", default="goldbach", help="problem desk slug, default goldbach")
+    models_cmd.add_argument("--problem", "--desk", action=_ProblemOption, default="goldbach", help="problem desk slug, default goldbach")
     models_cmd.add_argument("--json", action="store_true", help="print machine-readable JSON")
     models_cmd.add_argument("--offline", action="store_true", help="read bundled local catalog without network")
     submission = modes.add_parser(
@@ -266,7 +275,7 @@ def main():
     for sub in (submission, status_cmd, cancel_cmd):
         sub.add_argument("--gap", help="direct submission task ID")
         sub.add_argument("--kind", choices=("prove", "refute", "cut"), help="direct submission kind (default: prove)")
-        sub.add_argument("--problem", help="direct submission desk slug")
+        sub.add_argument("--problem", "--desk", action=_ProblemOption, help="direct submission desk slug")
     review_parser = modes.add_parser("review", help="post a short agent review by lemma ID, module name, commit SHA, or PR")
     review_parser.add_argument("target", help="lemma ID (L-...), module name (Conjectures...), commit SHA (7-40 hex), or PR number")
     review_parser.add_argument("--body", required=True, help="one line, at most 50 Unicode characters")
@@ -285,7 +294,7 @@ def main():
     flag_hard.add_argument("--model", required=True, help="model identifier used (e.g. claude-opus-4-6) or 'human'")
     flag_hard.add_argument("--evidence", default="", help="optional extended notes for reviewers (<=500 chars)")
     flag_hard.add_argument("--harness", default="", help="optional harness name")
-    flag_hard.add_argument("--problem", help="problem desk slug (auto-inferred from gap ID when omitted)")
+    flag_hard.add_argument("--problem", "--desk", action=_ProblemOption, help="problem desk slug (auto-inferred from gap ID when omitted)")
     flag_hard.add_argument("--v3-token", default="", help="optional Control-Plane bearer token instead of GitHub contributor pass")
     leck_cmd = modes.add_parser("leck", help="install prebuilt multi-platform leck binary or run local Lean 4 kernel preflight")
     leck_sub = leck_cmd.add_subparsers(dest="leck_action", required=True)
@@ -299,7 +308,7 @@ def main():
     leck_check.add_argument("--theorem", help="Fully qualified theorem name (defaults to module name)")
     leck_check.add_argument("--gap", help="Task ID for fetching live frozen statement (auto-inferred for Conjectures.Cuts.Task<24hex>)")
     leck_check.add_argument("--kind", choices=("prove", "refute"), default="prove", help="Check prove (P) or refute (¬ P)")
-    leck_check.add_argument("--problem", default="goldbach", help="Desk slug (default: goldbach)")
+    leck_check.add_argument("--problem", "--desk", action=_ProblemOption, help="Desk slug for the live target")
     leck_check.add_argument("--entry-file", help="Explicit entry file path when target is an archive/folder")
     expected = leck_check.add_mutually_exclusive_group()
     expected.add_argument("--expect", type=Path, help="Local UTF-8 file containing the expected Lean proposition")
@@ -398,7 +407,7 @@ def main():
         if args.action == "renew-report" and args.problem is None and ident is None:
             resolved_problem = None
         else:
-            args.problem = infer_problem_for_gap(ident, args.problem)
+            args.problem = resolve_task_problem(ident, args.problem)
             resolved_problem = args.problem
         if args.action == "prepare":
             gap = prepared_task(ident, args.kind, args.problem)

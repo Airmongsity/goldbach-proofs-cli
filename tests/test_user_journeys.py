@@ -59,6 +59,8 @@ class FixtureDesk(BaseHTTPRequestHandler):
             body = json.loads(body)
         self.server.calls.append((self.command, url.path, query, self.headers, body))
         if self.command == "GET":
+            if url.path == "/api/v1/tasks/" + ID:
+                return self.respond(200, TASK)
             if url.path == "/api/v1/tasks":
                 if self.headers.get("X-Goldbach-Auth") != PASS:
                     return self.respond(401, {"error": "missing_test_pass"})
@@ -140,7 +142,7 @@ class UserJourneys(unittest.TestCase):
         self.assertEqual([call[2]["offset"] for call in self.site.calls], ["0", "1"])
         self.assertTrue(all(call[2]["ready_only"] == "1" and "summary" not in call[2] for call in self.site.calls))
         proof = self.root / "我的 proof.lean"
-        prepared = json.loads(self.invoke("prepare", ID, "--problem", "erdos", "--out", str(proof)).stdout)
+        prepared = json.loads(self.invoke("prepare", ID, "--out", str(proof)).stdout)
         self.assertEqual(prepared["gap"]["id"], ID)
         self.assertEqual(proof.read_bytes(), prepared["template"].encode())
         source = proof.read_bytes().replace(b"sorry", b"rfl")
@@ -155,7 +157,7 @@ class UserJourneys(unittest.TestCase):
         proof.unlink()
         self.assertEqual(json.loads(self.invoke(*args, "--status").stdout)["state"], "accepted")
         self.assertEqual([(method, path) for method, path, *_ in self.site.calls], [
-            ("GET", "/api/v1/tasks"), ("GET", "/api/v1/tasks"),
+            ("GET", "/api/v1/tasks"), ("GET", "/api/v1/tasks"), ("GET", "/api/v1/tasks/" + ID),
             ("POST", DESK + "prepare-task"), ("POST", DESK + "prepare-task"), ("POST", DESK + "prepare-task"),
             ("POST", DESK + "submit-direct"), ("PUT", "/upload"), ("POST", DESK + "status"),
         ])

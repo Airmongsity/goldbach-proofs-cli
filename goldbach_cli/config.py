@@ -269,7 +269,7 @@ def authenticated_login():
         return command(*args)
 
 
-def infer_problem_for_gap(requested, problem):
+def infer_problem_for_gap(requested, problem, *, fallback="goldbach"):
     if problem is not None:
         return problem
     if not requested or requested.startswith("L-goldbach-"):
@@ -289,7 +289,7 @@ def infer_problem_for_gap(requested, problem):
                     return slug
         except (OSError, ValueError, AttributeError, KeyError, TypeError):
             pass
-    return "goldbach"
+    return fallback
 
 
 TELEMETRY_FIELDS = ("reasoning_effort", "token_usage", "task_time_ms")

@@ -27,6 +27,7 @@ from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import Any
 
+from .catalogue import resolve_task_problem
 from .config import SITE, authenticated_login, cli_command, infer_problem_for_gap, save, submission_telemetry
 from .direct_submission import register_direct
 from .http_auth import NoRedirect, desk, ensure_contributor_pass
@@ -248,7 +249,7 @@ def _state_file_for(source_path: Path, gap_id: str, kind: str = "prove") -> Path
     return base_dir / f".submit-state-{gap_id}{suffix}.json"
 
 
-def _load_state(path: Path, gap_id: str, kind: str, problem: str, handle: str | None = None) -> dict:
+def _load_state(path: Path, gap_id: str, kind: str, problem: str | None, handle: str | None = None) -> dict:
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -258,6 +259,11 @@ def _load_state(path: Path, gap_id: str, kind: str, problem: str, handle: str | 
         raise SystemExit(f"Cannot read the submission receipt at {path}. Keep it for recovery.") from None
     if not isinstance(state, dict) or not isinstance(state.get("token"), str) or not state["token"]:
         raise SystemExit(f"Invalid submission receipt at {path}. Keep it for recovery.")
+    saved_problem = state.get("problem")
+    if saved_problem is not None and (not isinstance(saved_problem, str)
+                                      or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", saved_problem)):
+        raise SystemExit(f"Invalid problem in receipt at {path}. Keep it for recovery.")
+    problem = problem or saved_problem
     for key, value in (("site", SITE), ("problem", problem), ("gap", gap_id), ("kind", kind)):
         if key in state and state[key] != value:
             raise SystemExit(f"Receipt {key} does not match this request. Check GOLDBACH_SITE, --problem, --gap and --kind.")
@@ -276,8 +282,10 @@ def _archive_target(gap_id, kind, problem, v3_token):
         from .v3_control import validate_prepared_target
 
         gap = validate_prepared_target(prep, gap_id, kind)
-        if gap.get("desk", problem) != problem:
-            raise SystemExit(f"Task belongs to another desk. Pass --problem {gap.get('desk')}.")
+        problem = problem or gap.get("desk")
+        if (not isinstance(problem, str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", problem)
+                or gap.get("desk", problem) != problem):
+            raise SystemExit(f"Task belongs to another desk. Check --problem {gap.get('desk')}.")
     else:
         prep = desk("prepare-task", {"gap": gap_id, "kind": kind}, problem=problem)
         gap = prep.get("gap")
@@ -317,10 +325,10 @@ def submit_gap_archive(args: Any) -> int:
         if not gap_id:
             raise SystemExit(f"Could not infer gap ID from {module}. Pass --gap ID and --problem DESK.")
 
-    problem = infer_problem_for_gap(gap_id, args.problem)
     state_file = _state_file_for(source, gap_id, kind)
     if lookup:
-        st = _load_state(state_file, gap_id, kind, problem, args.handle)
+        st = _load_state(state_file, gap_id, kind, args.problem, args.handle)
+        problem = infer_problem_for_gap(gap_id, args.problem or st.get("problem"))
         if args.status:
             info = desk("status", {}, token=st["token"], problem=problem)
         else:
@@ -336,7 +344,10 @@ def submit_gap_archive(args: Any) -> int:
 
     if not source.exists():
         raise SystemExit(f"Source path does not exist: {source}")
+    problem = (infer_problem_for_gap(gap_id, args.problem, fallback=None) if args.v3_token
+               else resolve_task_problem(gap_id, args.problem))
     live_gap = _archive_target(gap_id, kind, problem, args.v3_token)
+    problem = problem or live_gap["desk"]
     policy = {}
     tar_snapshot = None
     if args.v3_token:

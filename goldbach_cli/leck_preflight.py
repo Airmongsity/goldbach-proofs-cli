@@ -36,7 +36,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from .config import infer_problem_for_gap
+from .catalogue import resolve_task_problem
 from .http_auth import desk
 from .lean_guard import parse_import_header
 
@@ -507,8 +507,8 @@ def _parse_json_tail(stdout: str) -> dict[str, Any] | None:
     return None
 
 
-def _fetch_live_statement(gap_id: str, *, kind: str = "prove", problem: str = "goldbach") -> str:
-    prob = infer_problem_for_gap(gap_id, problem)
+def _fetch_live_statement(gap_id: str, *, kind: str = "prove", problem: str | None = None) -> str:
+    prob = resolve_task_problem(gap_id, problem)
     response = desk("prepare-task", {"gap": gap_id, "kind": kind}, problem=prob)
     gap = response.get("gap")
     if (not isinstance(gap, dict) or gap.get("id") != gap_id or response.get("kind") != kind
@@ -814,7 +814,7 @@ def leck_command(args: Any) -> int:
         if args.expect:
             expected_statement = Path(args.expect).expanduser().read_text(encoding="utf-8").strip()
         elif not args.no_expect:
-            gap_id = args.gap or (infer_gap_id(module, args.problem) if args.kind == "prove" else None)
+            gap_id = args.gap or (infer_gap_id(module, args.problem or "goldbach") if args.kind == "prove" else None)
             if gap_id:
                 expected_statement = _fetch_live_statement(gap_id, kind=args.kind, problem=args.problem)
 

@@ -26,6 +26,7 @@ from .config import (
     cli_command,
     command,
     current_branch,
+    infer_problem_for_gap,
     save,
 )
 from .http_auth import NoRedirect, desk, load_public_json, manifest_digest
@@ -59,6 +60,29 @@ def catalogue_status(problem, cache_dir):
                      for i, (ident, generated, digest) in enumerate(manifest)]}
 
 
+def resolve_task_problem(ident, problem=None):
+    """Use the requested desk or local catalogue first. Never guess a dynamic slug from a task prefix."""
+    known = infer_problem_for_gap(ident, problem, fallback=None)
+    if known is not None:
+        return known
+    from types import SimpleNamespace
+    from . import v3_control
+
+    hint = f"Could not determine the desk for {ident}. Pass --problem DESK from the task listing."
+    if not isinstance(ident, str) or not GAP_ID.fullmatch(ident):
+        raise SystemExit(hint)
+    client = v3_control.build_client(SimpleNamespace(url=SITE))
+    try:
+        result = client.request("GET", f"/api/v1/tasks/{ident}")
+    except (v3_control.ApiError, OSError) as exc:
+        raise SystemExit(f"{hint} ({exc})") from None
+    slug = result.get("desk") if isinstance(result, dict) else None
+    if (not isinstance(slug, str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug)
+            or result.get("id") != ident):
+        raise SystemExit(hint)
+    return slug
+
+
 def list_tasks(problem, limit, *, ready_only=False, include_challenges=False, full_statement=False, compact=False):
     from types import SimpleNamespace
     from . import v3_control
@@ -83,7 +107,9 @@ def list_tasks(problem, limit, *, ready_only=False, include_challenges=False, fu
     total = None
     batch = []
     while len(rows) < limit:
-        batch_limit = min(page_cap, limit - len(rows))
+        # When filters discard most records, asking for one missing row at a
+        # time can otherwise turn a tiny shortlist into hundreds of requests.
+        batch_limit = page_cap if offset > len(rows) else min(page_cap, limit - len(rows))
         params = {"desk": problem, "status": "open", "limit": batch_limit, "offset": offset}
         if ready_only:
             params["ready_only"] = "1"
@@ -106,7 +132,10 @@ def list_tasks(problem, limit, *, ready_only=False, include_challenges=False, fu
             if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]:
                 raise ValueError("Malformed task listing: each task needs an ID")
             ident = row["id"]
-            if (not include_challenges and row.get("challenge_only")) or row.get("claims_closed"):
+            if row.get("desk", problem) != problem:
+                raise ValueError(f"Unexpected task desk for {ident}. Check the --problem filter and GOLDBACH_SITE.")
+            if ((not include_challenges and row.get("challenge_only")) or row.get("claims_closed")
+                    or row.get("status", "open") != "open"):
                 rows.pop(ident, None)
                 continue
             if compact:
@@ -126,7 +155,7 @@ def list_tasks(problem, limit, *, ready_only=False, include_challenges=False, fu
     return {
         "problem": problem, "desk": problem,
         "available": len(tasks), "total": total if total is not None else offset,
-        "has_more": bool(batch) and total is not None and offset < total,
+        "has_more": len(rows) > limit or (bool(batch) and total is not None and offset < total),
         "tasks": tasks,
     }
 
