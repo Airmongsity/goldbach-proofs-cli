@@ -17,6 +17,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -190,7 +191,16 @@ def save(path, state):
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             json.dump(state, stream)
-        os.replace(temporary, path)
+        # A transient Windows sharing violation can occur just after the previous
+        # write. Retry only the local rename, never an associated network action.
+        for delay in (0.01, 0.03, 0.09, 0.27, None):
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError as exc:
+                if delay is None or getattr(exc, "winerror", None) not in (5, 32, 33):
+                    raise
+                time.sleep(delay)
     finally:
         Path(temporary).unlink(missing_ok=True)
 
