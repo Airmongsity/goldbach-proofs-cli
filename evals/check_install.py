@@ -2,10 +2,12 @@
 
 import json
 import os
+import runpy
 import subprocess
 import sys
 import sysconfig
 import tempfile
+import unittest
 from pathlib import Path
 
 
@@ -60,6 +62,14 @@ def main():
         assert hold["status"] == "HOLD" and len(hold["blocked"]) == 2
         assert all(len(errors) > 1 and "missing authors" in errors for errors in hold["blocked"].values())
         print(f"All entry points, {len(files)} installed resources and the offline review exercise passed.")
+        # Use the installed launcher in each isolated Desk journey, with an empty
+        # PATH in the child so no older global command can mask breakage.
+        tests = Path(__file__).resolve().parents[1] / "tests" / "test_user_journeys.py"
+        journeys = runpy.run_path(str(tests))["UserJourneys"]
+        journeys.launcher = [str(cli)]
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(journeys)
+        if not unittest.TextTestRunner().run(suite).wasSuccessful():
+            raise SystemExit("Installed-package journeys failed.")
 
 
 if __name__ == "__main__":

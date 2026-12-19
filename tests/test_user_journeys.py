@@ -17,7 +17,6 @@ from urllib.parse import parse_qs, urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CLI = [sys.executable, "-B", str(ROOT / "goldbach_cli.py")]
 PASS = "fixture-contributor-pass"
 TICKET = "fixture-upload-ticket"
 ID = "L-erdos-demo"
@@ -102,6 +101,8 @@ class FixtureDesk(BaseHTTPRequestHandler):
 
 
 class UserJourneys(unittest.TestCase):
+    launcher = [sys.executable, "-B", str(ROOT / "goldbach_cli.py")]
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="Goldbach 空白 目录 ")
         self.addCleanup(tmp.cleanup)
@@ -128,7 +129,7 @@ class UserJourneys(unittest.TestCase):
         }}), encoding="utf-8")
 
     def invoke(self, *args, stdin="", launcher=None):
-        result = subprocess.run([*(launcher or CLI), *args], input=stdin, cwd=self.root, env=self.env, timeout=30,
+        result = subprocess.run([*(launcher or self.launcher), *args], input=stdin, cwd=self.root, env=self.env, timeout=30,
                                 text=True, encoding="utf-8", capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout[:300])
         for secret in SECRET_KEYS:
