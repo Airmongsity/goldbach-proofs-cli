@@ -34,10 +34,35 @@ def inspect_parent(expected, rows):
     return result
 
 
-def verify_entry(expected, base, read):
-    """Verify first-open public discovery without taking a lease or submitting anything."""
+def routing_observation(desk, rows, report):
+    """Report only what /api/v1/tasks can show, never a claim or release verdict."""
+    challenges = sorted(key for key, t in rows.items() if t.get("challenge_only") is True)
+    unknown = sum(type(t.get("challenge_only")) is not bool for t in rows.values())
+    if not report.get("complete") or report.get("summary") or unknown:
+        observation = "INCOMPLETE"
+    elif not rows:
+        observation = "EMPTY_DESK"
+    elif not challenges:
+        observation = "NO_VISIBLE_CHALLENGE"
+    else:
+        observation = "VISIBLE_CHALLENGES"
+    return {
+        "desk": desk, "observed_utc": datetime.now(timezone.utc).isoformat(),
+        "observation": observation, "coverage": report, "visible_task_sha256": digest(rows),
+        "visible_challenge_ids": challenges, "missing_flag_count": unknown,
+        "open_dynamic_targets": sorted(key for key in challenges if rows[key].get("role") == "target"
+                                       and rows[key].get("status") == "open"
+                                       and rows[key].get("origin") == "dynamic"),
+        "claim_checked": False, "track_b_routing": "UNKNOWN",
+        "note": "Metadata alone cannot confirm automatic claim or recommendation behavior. "
+                "Request same-desk deployment evidence. Do not claim a task as a test.",
+    }
+
+
+def verify_entry(expected, base, read, rows):
+    """Observe public detail, target board and the complete v1 row without claiming."""
     tid, desk = expected["id"], expected["desk"]
-    prefix = "/problems/" + quote(desk, safe="") + "/"
+    prefix = "/" if desk == "goldbach" else "/problems/" + quote(desk, safe="") + "/"
     key = quote(tid, safe="")
     evidence = {}
 
@@ -60,27 +85,13 @@ def verify_entry(expected, base, read):
     if not any(is_target(row) for row in page.get("gaps", [])):
         raise ValueError("direct parent absent from public target board")
 
-    for opted in (0, 1):
-        seen, total = set(), None
-        while True:
-            path = f"tasks?limit=100&offset={len(seen)}&view=compact&include_challenges={opted}"
-            data = fetch(path)
-            rows, count = data.get("tasks"), data.get("available")
-            if (data.get("problem") != desk or type(count) is not int or count < 0
-                    or (total is not None and total != count) or not isinstance(rows, list)):
-                raise ValueError("inconsistent public task list")
-            total = count
-            for row in rows:
-                item = row.get("id")
-                if not item or item in seen or (item == tid and (not opted or not is_target(row))):
-                    raise ValueError("invalid listing or parent exposed in ordinary pool")
-                seen.add(item)
-            if len(seen) == total:
-                break
-            if not rows or len(seen) > total:
-                raise ValueError("incomplete discovery page")
-        if opted and tid not in seen:
-            raise ValueError("direct parent missing from opt-in pool")
+    matches = [row for row in rows if row.get("id") == tid]
+    if (len(matches) != 1 or matches[0].get("desk") != desk or not is_target(matches[0])
+            or matches[0].get("status") != "open"):
+        raise ValueError("missing, ambiguous or changed parent in the complete v1 desk read")
+    evidence["v1_parent"] = digest(matches[0])
     return dict(url=base.rstrip("/") + prefix + "?lang=zh&lemma=" + key + "#roadmap",
-                checked_utc=datetime.now(timezone.utc).isoformat(), response_hashes=evidence)
+                checked_utc=datetime.now(timezone.utc).isoformat(), response_hashes=evidence,
+                discovery="public_target_board_and_v1_metadata", claim_checked=False,
+                ordinary_claim_excluded="UNKNOWN", ordinary_recommendation_excluded="UNKNOWN")
 

@@ -1,56 +1,31 @@
 # -*- coding: utf-8 -*-
-"""First-run check for a machine that has never run this skill.
+"""Check public overview, authenticated task listing and optional Lean setup.
 
-Standard library only, and write-free: it prints a checklist to stdout and
-creates nothing on disk.  It answers three questions:
-
-  1. is the desk reachable at GOLDBACH_BASE, and how big is it?
-  2. is a token candidate present (and, with --probe, can it write)?
-  3. does the Lean toolchain resolve, and is LEAN_PATH complete?
-
-Nothing here is required for a read-only round except GOLDBACH_BASE: every read
-endpoint on this desk is public.  A missing token or a missing Lean checkout is
-reported as a warning, not a failure.
-
-Usage:
-  python preflight.py            # no writes, no token probe
-  python preflight.py --probe    # real PATCH on an approved GOLDBACH_PROBE_TASK
-
-Exit code 0 when the desk is reachable (and, with --probe, a write-capable
-token was found); 1 otherwise; 2 when GOLDBACH_BASE is not set.
+The default run only performs GET requests. Use --probe solely to request
+an actual PATCH on an approved GOLDBACH_PROBE_TASK. Exit 0 requires a
+readable list, exit 1 means a failed check and exit 2 a configuration error.
 """
 import argparse
 import json
 import os
 import subprocess
 import sys
-import urllib.error
-import urllib.request
 
 sys.dont_write_bytecode = True          # keep the skill directory clean
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import desk_auth  # noqa: E402
+from desk_api import call  # noqa: E402
 
 OK, WARN, BAD = "[ ok ]", "[warn]", "[FAIL]"
 
 
-def _get(path, timeout=60):
-    req = urllib.request.Request(
-        desk_auth.base_or_none() + path,
-        headers={"Accept": "application/json",
-                 "User-Agent": "goldbach-research-loop"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, r.read().decode("utf-8", "replace")
-    except urllib.error.HTTPError as e:
-        return e.code, e.read().decode("utf-8", "replace")
-    except Exception as e:              # noqa: BLE001
-        return -1, repr(e)
+def _get(path):
+    return call("GET", path, retries=1)
 
 
 def check_python():
     v = "%d.%d.%d" % sys.version_info[:3]
-    print("%s python %s" % (OK if sys.version_info[:2] >= (3, 7) else WARN, v))
+    print("%s python %s" % (OK if sys.version_info[:2] >= (3, 10) else WARN, v))
 
 
 def check_base():
@@ -64,14 +39,16 @@ def check_base():
     code, txt = _get("/api/v1/overview")
     if code != 200:
         print("%s desk not reachable: GET /api/v1/overview -> HTTP %s" % (BAD, code))
-        print("       %s" % txt[:200].replace("\n", " "))
         return False
     try:
         d = json.loads(txt)
-        tasks_summary = d.get("tasks") if isinstance(d, dict) else None
+        if not isinstance(d, dict) or d.get("error"):
+            raise ValueError("invalid overview")
+        tasks_summary = d.get("tasks")
         total = tasks_summary.get("open") if isinstance(tasks_summary, dict) else None
-    except Exception:                   # noqa: BLE001
-        total = None
+    except (ValueError, TypeError):
+        print("%s invalid /api/v1/overview JSON. Check GOLDBACH_BASE." % BAD)
+        return False
     print("%s desk reachable; /api/v1/overview reports open_tasks=%s" % (OK, total))
 
     code2, _ = _get("/api/catalogue-status?view=compact")
@@ -82,12 +59,28 @@ def check_base():
     return True
 
 
+def check_task_access():
+    code, raw = _get("/api/v1/tasks?status=open&limit=1&summary=1")
+    if code == 200:
+        try:
+            result = json.loads(raw)
+            if (isinstance(result, dict) and isinstance(result.get("tasks"), list)
+                    and type(result.get("total")) is int and result["total"] >= 0):
+                print("%s authenticated /api/v1/tasks listing" % OK)
+                return True
+        except (TypeError, ValueError):
+            pass
+    print("%s /api/v1/tasks list unavailable (HTTP %s). Check GOLDBACH_BASE and "
+          "GOLDBACH_TOKEN or GOLDBACH_AUTH_PASS." % (BAD, code))
+    return False
+
+
 def check_token(probe):
     cands = desk_auth.candidates()
     if not cands:
         print("%s no token candidate: set GOLDBACH_TOKEN"
               % WARN)
-        print("       reads do not need one; writes do")
+        print("       a contributor pass can read tasks but cannot publish")
         return False
     print("%s %d token candidate(s)" % (OK, len(cands)))
     for tok, origin in cands:
@@ -165,10 +158,14 @@ def main():
     if not base_ok:
         print("\nnot ready: the desk must be reachable before anything else.")
         return 1
-    token_ok = check_token(probe)
+    can_read = check_task_access()
+    token_ok = check_token(probe) if can_read else False
     lean_ok = check_lean()
 
     print("-" * 72)
+    if not can_read:
+        print("Read-only task survey is not ready. Public overview access is insufficient.")
+        return 1
     if probe and not token_ok:
         print("PATCH not verified. Check the selected task, site and credential.")
         return 1

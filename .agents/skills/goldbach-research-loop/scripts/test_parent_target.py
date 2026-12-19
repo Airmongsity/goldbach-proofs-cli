@@ -92,19 +92,25 @@ class ParentTests(unittest.TestCase):
             return target
         if "/api/task-page" in path:
             return {"gaps": [target]}
-        rows = [target] if "include_challenges=1" in path else []
-        return dict(problem="d", tasks=rows, available=len(rows))
+        raise AssertionError("unexpected or retired endpoint " + path)
 
     def test_entry_detects_exposure_and_missing_or_closed_target(self):
         for fragment, invalid in [
-                ("include_challenges=1", dict(problem="d", available=0, tasks=[])),
-                ("include_challenges=0", dict(problem="d", available=1, tasks=[self.live])),
                 ("task-page", dict(gaps=[])),
                 ("task?", dict(self.live, claims_closed=True)),
-                ("include_challenges=0", dict(problem="d", available=8, tasks=[]))]:
+                ("task?", dict(self.live, challenge_only=False))]:
             with self.subTest(fragment=fragment), self.assertRaises(ValueError):
                 parent_target.verify_entry(self.target, "https://example.org",
-                                           lambda path: invalid if fragment in path else self.fixture(path))
+                                           lambda path: invalid if fragment in path else self.fixture(path),
+                                           [self.live])
+        for rows in ([], [self.live] * 2, [dict(self.live, challenge_only=False)],
+                     [dict(self.live, desk="other")], [dict(self.live, status="closed")]):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                parent_target.verify_entry(self.target, "https://example.org", self.fixture, rows)
+        entry = parent_target.verify_entry(self.target, "https://example.org", self.fixture, [self.live])
+        self.assertFalse(entry["claim_checked"])
+        self.assertEqual(entry["ordinary_claim_excluded"], "UNKNOWN")
+        self.assertIn("v1_parent", entry["response_hashes"])
 
     def test_gzip_all_status_reads(self):
         for path in ("urllib.request.urlopen", "watch_desks.OPENER.open"):

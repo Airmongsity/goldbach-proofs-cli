@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """Inspect the current process credential or explicitly probe an owned task.
 
-Only GOLDBACH_TOKEN is eligible. Set GOLDBACH_BASE for HTTP operations.
+Only GOLDBACH_TOKEN is eligible for publishing. For task reads only, a
+GOLDBACH_AUTH_PASS can be used instead. Set GOLDBACH_BASE for HTTP operations.
 --list is offline. --list --validate checks public routes, not permissions.
 --check performs a real PATCH and requires GOLDBACH_PROBE_TASK or --probe-task
 to identify an explicitly approved task of our own. It does not establish
@@ -20,16 +21,26 @@ import urllib.parse
 import urllib.request
 
 CONFIG_HINT = (
-    "GOLDBACH_BASE is not set.\n"
+    "GOLDBACH_BASE must be a site base URL without embedded credentials, query or fragment.\n"
     "This package ships no host name and no credentials.  Ask the desk owner\n"
     "for the base URL and set it, e.g.\n"
-    "  PowerShell: $env:GOLDBACH_BASE = 'https://<host>/<desk-path>'\n"
-    "  bash:       export GOLDBACH_BASE='https://<host>/<desk-path>'\n"
+    "  PowerShell: $env:GOLDBACH_BASE = 'https://www.goldbach.tech'\n"
+    "  bash:       export GOLDBACH_BASE='https://www.goldbach.tech'\n"
     "See references/first-run-setup.md."
 )
 
 def base_or_none():
-    return os.environ.get("GOLDBACH_BASE", "").strip().rstrip("/") or None
+    value = os.environ.get("GOLDBACH_BASE", "").strip().rstrip("/")
+    if value:
+        try:
+            site = urllib.parse.urlsplit(value)
+            if (site.scheme not in ("https", "http") or not site.hostname
+                    or site.username is not None or site.password is not None or site.query or site.fragment):
+                return None
+            _ = site.port
+        except ValueError:
+            return None
+    return value or None
 
 
 def require_base():
@@ -44,6 +55,32 @@ def candidates():
     """Only use the current process environment, per project policy."""
     token = os.environ.get("GOLDBACH_TOKEN", "").strip()
     return [(token, "env:GOLDBACH_TOKEN")] if len(token) >= 20 else []
+
+
+def reader_headers(base, path):
+    """Select an explicit, site-matched read credential without a write probe."""
+    if base.rstrip("/") != base_or_none():
+        return {}
+    endpoint = urllib.parse.urlsplit(path).path
+    if not (endpoint == "/api/v1/tasks" or endpoint.startswith(("/api/v1/jobs/", "/api/v1/tasks/"))):
+        return {}
+    bearer = os.environ.get("GOLDBACH_TOKEN", "").strip()
+    if bearer:
+        return {"Authorization": "Bearer " + bearer}
+    contributor = os.environ.get("GOLDBACH_AUTH_PASS", "").strip()
+    if contributor and endpoint == "/api/v1/tasks":
+        return {"X-Goldbach-Auth": contributor}
+    return {}
+
+
+def request(url, method, headers, data=None):
+    req = urllib.request.Request(url, method=method, data=data)
+    for name, value in headers.items():
+        if name.lower() in ("authorization", "x-goldbach-auth"):
+            req.add_unredirected_header(name, value)
+        else:
+            req.add_header(name, value)
+    return req
 
 
 def retry_delay(headers, fallback):
@@ -66,8 +103,7 @@ def _req(method, path, tok, body=None, timeout=90):
         h["Authorization"] = "Bearer " + tok
     if data is not None:
         h["Content-Type"] = "application/json"
-    req = urllib.request.Request(require_base() + path, data=data, headers=h,
-                                 method=method)
+    req = request(require_base() + path, method, h, data)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, r.read().decode("utf-8", "replace")
@@ -112,10 +148,10 @@ def whoami_can_publish(tok, verbose=False):
 
 def can_write(tok, probe_task=None, verbose=False):
     """Check publish scope by default. An explicitly requested PATCH must succeed."""
-    tid = (probe_task or pick_probe_task() or "").strip()
+    tid = (probe_task or "").strip()
     if not tid:
         if verbose:
-            print("  no GOLDBACH_PROBE_TASK set; checking read-only /api/v1/whoami")
+            print("  checking read-only /api/v1/whoami")
         return whoami_can_publish(tok, verbose)
     code, txt = _req("GET", "/api/v1/tasks/" + urllib.parse.quote(tid), tok)
     if code != 200:

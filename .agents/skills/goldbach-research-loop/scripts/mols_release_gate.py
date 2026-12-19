@@ -271,6 +271,9 @@ def check_one(body, base, task, record, root, commit, now):
         check = checks.get(name)
         try:
             if not isinstance(check, dict) or check.get("status") != "PASS":
+                if name == "track_b_routing":
+                    raise ValueError("same-desk routing UNKNOWN. Use desk_api.py routing --desk "
+                                     + task["desk"] + " for a read-only observation. An empty list cannot verify claims.")
                 raise ValueError("missing or FAIL/UNKNOWN")
             if check.get("fingerprint") != wanted[name]:
                 raise ValueError("stale input binding")
@@ -343,9 +346,7 @@ def check_one(body, base, task, record, root, commit, now):
                 if (not isinstance(routing, dict) or routing.get("desk") != task["desk"]
                         or routing.get("cohort") != "dynamic"
                         or not badge(routing, "contract_revision")
-                        or any(routing.get(k) != "PASS" for k in
-                               ("research_opt_in", "ordinary_recommendation_excluded",
-                                "ordinary_claim_excluded", "dynamic_creation_supported"))):
+                        or any(routing.get(k) != "PASS" for k in ROUTING_CHECKS)):
                     raise ValueError("same-desk dynamic research pool behavior not proved")
             if name == "authorization":
                 authorization = check.get("authorization")
@@ -408,6 +409,10 @@ def enforce(body, base, commit, review_path=None):
         raise ValueError("Release blocked (no task request sent): " + json.dumps(bad, ensure_ascii=False))
 
 
+ROUTING_CHECKS = ("research_opt_in", "ordinary_recommendation_excluded",
+                  "ordinary_claim_excluded", "dynamic_creation_supported")
+
+
 def skeleton(body, base):
     desk, rows = split(body)
     validate_dependencies(rows)
@@ -417,7 +422,11 @@ def skeleton(body, base):
                   "statement_sha256": raw_hash(t["statement"].encode("utf-8")),
                   "gates": {k: {"status": "UNKNOWN", "fingerprint": v, "reviewer": "", "checked_at": "",
                                 "judgment": "", "evidence": [],
-                                **({"request_sha256": digest(body)} if k == "preview" else {})}
+                                **({"request_sha256": digest(body)} if k == "preview" else {}),
+                                **({"routing": {"desk": t.get("desk", desk), "cohort": "dynamic",
+                                                "contract_revision": "",
+                                                **dict.fromkeys(ROUTING_CHECKS, "UNKNOWN")}}
+                                   if k == "track_b_routing" else {})}
                             for k, v in bindings(body, base, t).items() if k in gate_names(t, True)}}
         for t in rows}}
 
