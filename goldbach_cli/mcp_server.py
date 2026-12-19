@@ -25,8 +25,8 @@ from .config import utf8_stdio
 from .desks import launch_desk_bundle, validate_desk_spec_local, verify_desk_live
 from .v3_control import ApiError, Client, DEFAULT_URL, build_client
 
-SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
-DEFAULT_PROTOCOL_VERSION = "2024-11-05"
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+DEFAULT_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
 AGENT_EXCHANGE_SUMMARY_MAX_CHARS = 100
 AGENT_EXCHANGE_MAX_ENTRIES_PER_TASK = 100
 _GITHUB_OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
@@ -787,6 +787,73 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+_READ_ONLY = {
+    "goldbach_whoami", "goldbach_get_policy", "goldbach_list_desks", "goldbach_get_desk",
+    "goldbach_validate_desk_spec", "goldbach_list_tasks", "goldbach_get_task",
+    "goldbach_exchange_status", "goldbach_list_task_exchange", "goldbach_get_job",
+    "goldbach_verify_desk_live", "goldbach_list_hard_flags", "goldbach_get_hard_flag",
+    "goldbach_list_revoked_hard_flag_permissions",
+}
+_TOOL_SCHEMAS = {tool["name"]: tool["inputSchema"] for tool in TOOLS}
+for _tool in TOOLS:
+    _tool["annotations"] = {"readOnlyHint": _tool["name"] in _READ_ONLY}
+
+
+def _check_value(key, value, spec):
+    """Check the subset of JSON Schema used by this server before dispatch."""
+    expected = spec.get("type")
+    types = {"boolean": bool, "integer": int, "string": str, "object": dict, "array": list}
+    if expected in types and type(value) is not types[expected]:
+        return f"{key} must be a JSON {expected}"
+    if "enum" in spec and value not in spec["enum"]:
+        return f"{key} must be one of {spec['enum']}"
+    if expected == "integer":
+        if value < spec.get("minimum", value) or value > spec.get("maximum", value):
+            return f"{key} is outside the allowed range"
+    if expected == "string":
+        if not spec.get("minLength", 0) <= len(value) <= spec.get("maxLength", len(value)):
+            return f"{key} must be {spec.get('minLength', 0)}..{spec.get('maxLength')} characters"
+    if expected == "array":
+        if not spec.get("minItems", 0) <= len(value) <= spec.get("maxItems", len(value)):
+            return f"{key} has an invalid number of items"
+        for index, child in enumerate(value):
+            message = _check_value(f"{key}[{index}]", child, spec.get("items", {}))
+            if message:
+                return message
+    if expected == "object":
+        for name, child in spec.get("properties", {}).items():
+            if name in value:
+                message = _check_value(f"{key}.{name}", value[name], child)
+                if message:
+                    return message
+    return None
+
+
+def _validate_tool_args(name, args):
+    if not isinstance(name, str) or name not in _TOOL_SCHEMAS:
+        return {"error": "unknown_tool", "message": f"unknown tool: {name!r}"}
+    if not isinstance(args, dict):
+        return {"error": "invalid_arguments", "message": "arguments must be a JSON object"}
+    schema = _TOOL_SCHEMAS[name]
+    props = schema["properties"]
+    unexpected = args.keys() - props.keys()
+    if unexpected:
+        hint = " Use goldbach_launch_desk_bundle for initial tasks." if (
+            name == "goldbach_create_desk" and "tasks" in unexpected
+        ) else ""
+        return {"error": "invalid_arguments",
+                "message": f"Unknown fields for {name}: {', '.join(sorted(map(str, unexpected)))}.{hint}"}
+    for key in schema.get("required", []):
+        if key not in args or (isinstance(args[key], str) and not args[key].strip()):
+            return {"error": "invalid_arguments", "message": f"{key} is required"}
+    for key, value in args.items():
+        message = _check_value(key, value, props[key])
+        if message:
+            code = {"reason_short": "invalid_hard_flag_reason", "summary": "invalid_summary"}.get(key)
+            return {"error": code or "invalid_arguments", "message": message}
+    return None
+
+
 class GoldbachMcpServer:
     """Pure-stdlib MCP JSON-RPC 2.0 server wrapping the Goldbach v3 control plane."""
 
@@ -794,7 +861,11 @@ class GoldbachMcpServer:
         self.client = client
 
     def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> tuple[bool, Any]:
-        args = dict(arguments or {})
+        args = arguments if arguments is not None else {}
+        invalid = _validate_tool_args(name, args)
+        if invalid:
+            return True, invalid
+        args = dict(args)
         try:
             if name == "goldbach_whoami":
                 if not getattr(self.client, "token", "") and getattr(self.client, "contributor_pass", ""):
@@ -1162,7 +1233,9 @@ class GoldbachMcpServer:
             return True, {"error": "internal_error", "message": str(exc)}
 
     def handle_message(self, msg: Any) -> dict[str, Any] | None:
-        if not isinstance(msg, dict):
+        if (not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0"
+                or not isinstance(msg.get("method"), str)
+                or ("id" in msg and type(msg["id"]) not in (str, int))):
             return {
                 "jsonrpc": "2.0",
                 "id": None,
@@ -1170,11 +1243,14 @@ class GoldbachMcpServer:
             }
         req_id = msg.get("id")
         method = msg.get("method")
-        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-
-        # Notifications have no id and must not receive a JSON-RPC response.
-        if req_id is None and isinstance(method, str) and method.startswith("notifications/"):
+        # An ID-less tools/call is not an actionable request. Never perform a
+        # mutation when the host cannot receive the outcome.
+        if req_id is None:
             return None
+        params = msg.get("params", {})
+        if not isinstance(params, dict):
+            return {"jsonrpc": "2.0", "id": req_id,
+                    "error": {"code": -32602, "message": "params must be an object"}}
 
         if method == "initialize":
             client_proto = str(params.get("protocolVersion") or "")
@@ -1216,8 +1292,6 @@ class GoldbachMcpServer:
                 },
             }
 
-        if req_id is None:
-            return None
         return {
             "jsonrpc": "2.0",
             "id": req_id,

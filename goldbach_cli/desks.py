@@ -7,15 +7,20 @@ and `goldbach_cli.mcp_server` (`goldbach-mcp` / `goldbach_cli.py mcp`).
 from __future__ import annotations
 
 import graphlib
+import html
+import http.client
 import json
 import re
-import time
+import zlib
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse, urlsplit
 from urllib.request import ProxyHandler, build_opener, urlopen
 
-from .v3_control import api_request, CLI_USER_AGENT, ApiError, Client, INVISIBLE_CHAR_RE, UnixHTTPConnection
+from .v3_control import (
+    CLI_USER_AGENT, INVISIBLE_CHAR_RE, ApiError, Client, UnixHTTPConnection,
+    api_request, job_accepted, read_job,
+)
 
 DESK_SLUG_RE = re.compile(r"^[a-z]+(?:-[a-z]+)*$")
 ROUTE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
@@ -288,9 +293,9 @@ def _http_probe(client: Client, path: str, *, timeout: float = 20.0) -> tuple[in
     import gzip as _gzip
 
     headers = {"User-Agent": CLI_USER_AGENT, "Accept-Encoding": "gzip"}
-    if client.token:
+    if client.token and path.startswith("/api/v1/"):
         headers["Authorization"] = f"Bearer {client.token}"
-    elif getattr(client, "contributor_pass", ""):
+    elif getattr(client, "contributor_pass", "") and path.startswith("/api/v1/"):
         headers["X-Goldbach-Auth"] = client.contributor_pass
     if client.unix_socket:
         conn = UnixHTTPConnection(client.unix_socket, timeout=timeout)
@@ -319,17 +324,19 @@ def _http_probe(client: Client, path: str, *, timeout: float = 20.0) -> tuple[in
         if raw and exc.headers and (exc.headers.get("Content-Encoding") or "").strip().lower() == "gzip":
             try:
                 raw = _gzip.decompress(raw)
-            except OSError:
+            except (OSError, EOFError, zlib.error):
                 pass
         return exc.code, (exc.headers.get("Content-Type") or "" if exc.headers else ""), raw
     except URLError as exc:
-        raise ApiError(0, "network_error", f"cannot reach {url}: {exc}")
+        raise ApiError(0, "network_error", f"cannot reach {path}: {exc.reason}") from None
 
 
 def verify_desk_live(client: Client, slug: str) -> dict[str, Any]:
     """Verify a desk's API record and live HTML / API endpoints after launch."""
     desk = client.request("GET", f"/api/v1/desks/{slug}")
-    visibility = str(desk.get("visibility") or "public")
+    if desk.get("slug") != slug or desk.get("visibility") not in ("public", "reserve"):
+        return {"ok": False, "slug": slug, "error": "Unexpected or missing desk identity/visibility"}
+    visibility = desk["visibility"]
     checks: dict[str, Any] = {
         "api_desk": {"ok": True, "visibility": visibility, "routes": len(desk.get("routes") or [])},
     }
@@ -351,7 +358,12 @@ def verify_desk_live(client: Client, slug: str) -> dict[str, Any]:
         ("api_overview", f"{base_path}api/overview", False),
         ("api_tasks", f"/api/v1/tasks?desk={slug}&limit=5&summary=1", False),
     ):
-        status, ctype, raw = _http_probe(client, path)
+        try:
+            status, ctype, raw = _http_probe(client, path)
+        except (ApiError, OSError, http.client.HTTPException, EOFError, zlib.error) as exc:
+            checks[key] = {"ok": False, "error": str(exc)}
+            all_ok = False
+            continue
         ok = status == 200 and (
             ("text/html" in ctype.lower() and b"site.css" in raw)
             if expect_html
@@ -359,9 +371,23 @@ def verify_desk_live(client: Client, slug: str) -> dict[str, Any]:
         )
         entry: dict[str, Any] = {"ok": ok, "status": status, "content_type": ctype, "bytes": len(raw)}
         if expect_html and ok:
-            text = raw.decode("utf-8", "replace")
+            text = html.unescape(raw.decode("utf-8", "replace"))
             title_check = desk.get("title_zh") if key == "page_zh" else desk.get("title_en")
             entry["title_present"] = bool(title_check and title_check in text)
+            if slug != "goldbach" and title_check:
+                ok = entry["title_present"]
+        elif ok:
+            try:
+                payload = json.loads(raw)
+            except ValueError:
+                payload = None
+            ok = isinstance(payload, dict) and not payload.get("error")
+            if ok and key == "api_tasks":
+                rows = payload.get("tasks")
+                ok = isinstance(rows, list) and all(
+                    isinstance(row, dict) and row.get("desk") == slug for row in rows
+                )
+        entry["ok"] = ok
         if not ok:
             all_ok = False
         checks[key] = entry
@@ -408,6 +434,9 @@ def launch_desk_bundle(
     )
 
     if dry_run:
+        if not desk_res.get("ok") or desk_res.get("dry_run") is not True:
+            return {"ok": False, "dry_run": True, "slug": slug, "stage": "desk_preview",
+                    "error": "Missing dry-run confirmation. Inspect the desk before retrying."}
         return {
             "ok": True,
             "dry_run": True,
@@ -422,39 +451,52 @@ def launch_desk_bundle(
             ),
         }
 
-    tasks_res: dict[str, Any] | None = None
-    job_res: dict[str, Any] | None = None
-    if tasks:
-        tasks_res = client.request(
-            "POST",
-            "/api/v1/tasks",
-            params={"skip_lean_check": "1"} if skip_lean_check else None,
-            json_body={"desk": slug, "tasks": tasks},
-        )
-        if wait_tasks and tasks_res.get("status") == "checking" and tasks_res.get("job_id"):
-            jid = str(tasks_res["job_id"])
-            while True:
-                job_res = client.request("GET", f"/api/v1/jobs/{jid}")
-                if job_res.get("state") in ("completed", "failed", "cancelled"):
-                    break
-                time.sleep(poll_interval)
+    if desk_res.get("slug") != slug or desk_res.get("visibility") not in ("public", "reserve"):
+        return {"ok": False, "slug": slug, "stage": "desk_receipt",
+                "error": "Unconfirmed desk creation. Inspect the desk before retrying."}
 
-    live_check: dict[str, Any] | None = None
-    if verify_live and desk_res.get("visibility") == "public":
-        live_check = verify_desk_live(client, slug)
+    # Desk creation and publishing are separate writes. Always preserve the
+    # first receipt, even if a later call or Lean verification fails.
+    out = {"ok": True, "dry_run": False, "slug": slug, "desk": desk_res,
+           "desk_created": True, "stage": "desk_created"}
+    if desk_res["visibility"] == "public":
+        out["public_url"] = f"{client.base_url}/problems/{slug}/"
+    if desk_res["visibility"] != desk_payload["visibility"]:
+        return {**out, "ok": False, "error": "Unexpected visibility. Inspect the desk before publishing tasks."}
+    try:
+        if tasks:
+            out["stage"] = "tasks_submission"
+            submission = client.request(
+                "POST", "/api/v1/tasks",
+                params={"skip_lean_check": "1"} if skip_lean_check else None,
+                json_body={"desk": slug, "tasks": tasks},
+            )
+            out["tasks_submission"] = submission
+            if submission.get("status") == "checking" and submission.get("job_id"):
+                jid = submission["job_id"]
+                out.update(stage="tasks_checking", tasks_published=False,
+                           next_step=f"gb job {jid} --wait")
+                if wait_tasks:
+                    job = read_job(client, jid, wait=True, poll_interval=poll_interval)
+                    out["tasks_job"] = job
+                    if not job_accepted(job):
+                        return {**out, "ok": False, "stage": "tasks_not_accepted",
+                                "next_step": "Inspect the job verdict and correct the tasks on the existing desk."}
+                    out.pop("next_step")
+                    out.update(stage="tasks_published", tasks_published=True)
+            elif submission.get("status") == "published":
+                out.update(stage="tasks_published", tasks_published=True)
+            else:
+                return {**out, "ok": False, "error": "Missing publication or check receipt. Inspect the existing desk."}
 
-    public_url = f"{client.base_url}/problems/{slug}/"
-    out: dict[str, Any] = {
-        "ok": True if live_check is None else bool(live_check.get("ok")),
-        "dry_run": False,
-        "slug": slug,
-        "public_url": public_url,
-        "desk": desk_res,
-    }
-    if tasks_res is not None:
-        out["tasks_submission"] = tasks_res
-    if job_res is not None:
-        out["tasks_job"] = job_res
-    if live_check is not None:
-        out["live_check"] = live_check
+        if verify_live and desk_res["visibility"] == "public":
+            live_check = verify_desk_live(client, slug)
+            out["live_check"] = live_check
+            if not live_check["ok"]:
+                out.update(ok=False, stage="live_verification")
+    except (ApiError, OSError, http.client.HTTPException) as exc:
+        out.update(ok=False, error=str(exc))
+        if isinstance(exc, ApiError):
+            out.update(status=exc.status, code=exc.code, details=exc.details)
+        out.setdefault("next_step", f"Desk already created. Inspect gb desk show {slug} before retrying other steps.")
     return out

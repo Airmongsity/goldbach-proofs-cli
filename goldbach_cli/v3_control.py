@@ -819,14 +819,58 @@ def cmd_cancel(args: argparse.Namespace) -> None:
     print(json.dumps(client.request("POST", f"/api/v1/submissions/{args.submission_id}/cancel"), indent=2))
 
 
+JOB_TERMINAL_STATES = ("completed", "failed", "cancelled")
+
+
+def read_job(client, job_id, *, wait=False, poll_interval=2.0):
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", str(job_id)):
+        raise SystemExit("Invalid job ID.")
+    while True:
+        job = client.request("GET", f"/api/v1/jobs/{job_id}")
+        if job.get("state") not in ("queued", "running", *JOB_TERMINAL_STATES):
+            raise ApiError(200, "invalid_job", f"Unknown job state. Resume with gb job {job_id}.")
+        if not wait or job["state"] in JOB_TERMINAL_STATES:
+            return job
+        time.sleep(poll_interval)
+
+
+def job_accepted(job):
+    result = job.get("result")
+    return job.get("state") == "completed" and isinstance(result, dict) and result.get("verdict") == "accepted"
+
+
+def cmd_job(args):
+    job = read_job(build_client(args), args.job_id, wait=args.wait)
+    print(json.dumps(job, indent=2, ensure_ascii=False))
+    if args.wait and not job_accepted(job):
+        raise SystemExit(2)
+
+
+def read_json_file(filename):
+    try:
+        return json.loads(Path(filename).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Cannot read JSON from {filename}: {exc}") from None
+
+
 def cmd_task_add(args: argparse.Namespace) -> None:
     client = build_client(args)
     if args.file:
-        payload = json.loads(Path(args.file).read_text(encoding="utf-8"))
+        payload = read_json_file(args.file)
         if isinstance(payload, list):
-            payload = {"desk": args.desk or "goldbach", "tasks": payload}
-        elif args.desk and "desk" not in payload and "problem" not in payload:
-            payload["desk"] = args.desk
+            payload = {"tasks": payload}
+        if not isinstance(payload, dict):
+            raise SystemExit("--file must contain a task object or a list of tasks.")
+        desk = payload.get("desk") or payload.get("problem")
+        if args.desk and desk and desk != args.desk:
+            raise SystemExit("The task file names a different desk than --desk.")
+        if not desk:
+            payload["desk"] = args.desk or "goldbach"
+        if "tasks" in payload and (not isinstance(payload["tasks"], list) or not payload["tasks"]
+                                   or not all(isinstance(t, dict) for t in payload["tasks"])):
+            raise SystemExit("Expected a non-empty tasks array of objects.")
+        if "dry_run" in payload or "skip_lean_check" in payload:
+            raise SystemExit("Remove dry_run and skip_lean_check from the JSON. Use explicit CLI flags.")
         if args.points_base is not None:
             if isinstance(payload.get("tasks"), list):
                 for item in payload["tasks"]:
@@ -861,16 +905,16 @@ def cmd_task_add(args: argparse.Namespace) -> None:
         },
         json_body=payload,
     )
-    if args.wait and res.get("status") == "checking" and res.get("job_id"):
-        jid = res["job_id"]
-        while True:
-            job = client.request("GET", f"/api/v1/jobs/{jid}")
-            if job["state"] in ("completed", "failed", "cancelled"):
-                print(json.dumps(job, indent=2, ensure_ascii=False))
-                if (job.get("result") or {}).get("verdict") != "accepted":
-                    raise SystemExit(2)
-                return
-            time.sleep(1.5)
+    if args.wait and res.get("status") == "checking":
+        jid = res.get("job_id")
+        if not jid:
+            raise SystemExit("Task check returned no job ID. Inspect the desk before retrying.")
+        print(f"Task check queued. Resume with gb job {jid} --wait", file=sys.stderr)
+        job = read_job(client, jid, wait=True)
+        print(json.dumps(job, indent=2, ensure_ascii=False))
+        if not job_accepted(job):
+            raise SystemExit(2)
+        return
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
@@ -991,12 +1035,11 @@ def cmd_desk_show(args: argparse.Namespace) -> None:
 
 
 def cmd_desk_create(args: argparse.Namespace) -> None:
-    from .desks import launch_desk_bundle
+    from .desks import launch_desk_bundle, validate_desk_spec_local
 
-    client = build_client(args)
     spec: dict[str, Any] = {}
     if args.file:
-        spec = json.loads(Path(args.file).read_text(encoding="utf-8"))
+        spec = read_json_file(args.file)
         if not isinstance(spec, dict):
             raise SystemExit("--file must contain a JSON object")
     for arg_name, key in (
@@ -1020,14 +1063,25 @@ def cmd_desk_create(args: argparse.Namespace) -> None:
     if args.route:
         spec["routes"] = [*list(spec.get("routes") or []), *(_parse_pipe_route(r) for r in args.route)]
     if args.tasks_file:
-        raw_tasks = json.loads(Path(args.tasks_file).read_text(encoding="utf-8"))
+        raw_tasks = read_json_file(args.tasks_file)
+        if isinstance(raw_tasks, dict):
+            task_desk = raw_tasks.get("desk") or raw_tasks.get("problem")
+            if task_desk and task_desk != spec.get("slug"):
+                raise SystemExit("--tasks-file names a different desk than the launch slug.")
         task_items = raw_tasks.get("tasks") if isinstance(raw_tasks, dict) else raw_tasks
         if not isinstance(task_items, list):
             raise SystemExit("--tasks-file must contain a JSON list or {tasks: [...]}")
         spec["tasks"] = [*list(spec.get("tasks") or []), *task_items]
 
+    if args.local_only:
+        local = validate_desk_spec_local(spec)
+        print(json.dumps({**local, "local_only": True}, indent=2, ensure_ascii=False))
+        if not local["ok"]:
+            raise SystemExit(1)
+        return
+
     res = launch_desk_bundle(
-        client,
+        build_client(args),
         spec,
         dry_run=bool(args.dry_run),
         skip_lean_check=bool(args.skip_lean_check),
@@ -1092,6 +1146,7 @@ def cmd_mcp(args: argparse.Namespace) -> None:
     from .mcp_server import GoldbachMcpServer
 
     client = build_client(args)
+    utf8_stdio(read_stdin=True)
     GoldbachMcpServer(client).serve_stdio()
 
 
@@ -1238,6 +1293,11 @@ def build_parser(*, prog: str = "gb") -> argparse.ArgumentParser:
 
     p_who = sub.add_parser("whoami", help="Verify current token & scopes")
     p_who.set_defaults(func=cmd_whoami)
+
+    p_job = sub.add_parser("job", help="Inspect a task verification job without resubmitting")
+    p_job.add_argument("job_id")
+    p_job.add_argument("--wait", action="store_true", help="Wait for the verdict and exit 2 unless accepted")
+    p_job.set_defaults(func=cmd_job)
 
     p_tasks = sub.add_parser("tasks", help="List tasks")
     p_tasks.add_argument("--desk", default="")
@@ -1393,8 +1453,10 @@ def build_parser(*, prog: str = "gb") -> argparse.ArgumentParser:
     p_dadd.add_argument("--tasks-file", help="Optional JSON file of initial tasks to publish onto the new desk")
     p_dadd.add_argument("--visibility", choices=("public", "reserve"))
     p_dadd.add_argument("--skip-lean-check", action="store_true")
-    p_dadd.add_argument("--dry-run", action="store_true")
-    p_dadd.add_argument("--wait", action="store_true", help="Wait for initial task Lean check jobs to finish")
+    stage = p_dadd.add_mutually_exclusive_group()
+    stage.add_argument("--local-only", action="store_true", help="Validate the bundle offline and exit")
+    stage.add_argument("--dry-run", action="store_true", help="Preview desk and routes on the server, tasks locally")
+    stage.add_argument("--wait", action="store_true", help="Wait for initial task Lean check jobs to finish")
     p_dadd.add_argument("--verify", action="store_true", help="Verify live HTML/API endpoints after public launch")
     p_dadd.set_defaults(func=cmd_desk_create)
 
