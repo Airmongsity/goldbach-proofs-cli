@@ -287,9 +287,11 @@ def _http_probe(client: Client, path: str, *, timeout: float = 20.0) -> tuple[in
     """Perform a raw GET request through the Client's base_url or unix_socket."""
     import gzip as _gzip
 
-    headers = {"User-Agent": "goldbach-proofs-cli-v3/2.11", "Accept-Encoding": "gzip"}
+    headers = {"User-Agent": "goldbach-proofs-cli-v3/2.11.1", "Accept-Encoding": "gzip"}
     if client.token:
         headers["Authorization"] = f"Bearer {client.token}"
+    elif getattr(client, "contributor_pass", ""):
+        headers["X-Goldbach-Auth"] = client.contributor_pass
     if client.unix_socket:
         conn = UnixHTTPConnection(client.unix_socket, timeout=timeout)
         try:

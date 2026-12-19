@@ -25,12 +25,13 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
-from .config import COMPILE_PROFILES, add_telemetry_arguments, submission_telemetry
+from .config import COMPILE_PROFILES, SITE, add_telemetry_arguments, submission_telemetry
+from .http_auth import load_latest_cached_contributor_pass
 from .lean_guard import FORBIDDEN_DECIDE_RE, check_source_guards, space_modulo
 
 DEFAULT_URL = "https://www.goldbach.tech"
 MAX_FULL_TASK_LIST_LIMIT = 50
-CLI_USER_AGENT = "goldbach-proofs-cli-v3/2.11"
+CLI_USER_AGENT = "goldbach-proofs-cli-v3/2.11.1"
 
 IMPORT_LINE_RE = re.compile(r"^\s*import\s+([A-Za-z0-9_.]+)\s*$")
 THEOREM_DECL_RE = re.compile(r"(?m)^\s*(?:private\s+|protected\s+)?theorem\s+[A-Za-z0-9_'.]+")
@@ -324,8 +325,20 @@ def build_client(args: argparse.Namespace) -> Client:
             token = cfg["token"]
         else:
             print(f"Saved token is for {saved_url}; run login for {url} or pass --token.", file=sys.stderr)
+    contributor_pass = (getattr(args, "contributor_pass", None) or "").strip()
+    if not token and not contributor_pass:
+        official_urls = {
+            DEFAULT_URL.rstrip("/"),
+            saved_url.rstrip("/"),
+            SITE.rstrip("/"),
+            "https://www.movan.tech/goldbach",
+        }
+        if url.rstrip("/") in official_urls:
+            contributor_pass = load_latest_cached_contributor_pass()
+        else:
+            contributor_pass = os.environ.get("GOLDBACH_AUTH_PASS", "").strip()
     sock = getattr(args, "unix_socket", None) or os.environ.get("GB_UNIX_SOCKET") or cfg.get("unix_socket") or ""
-    return Client(url, token=token, unix_socket=sock)
+    return Client(url, token=token, unix_socket=sock, contributor_pass=contributor_pass)
 
 
 def collect_submission_files(source_path: Path, entry_file: str) -> dict[str, bytes]:
@@ -1175,6 +1188,10 @@ def build_parser(*, prog: str = "gb") -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog=prog, description="Goldbach v3 Control-Plane (/api/v1/*) publishing & admin CLI")
     p.add_argument("--url", help=f"Server URL (default: {DEFAULT_URL} or GB_URL)")
     p.add_argument("--token", help="Bearer API token (or GB_TOKEN)")
+    p.add_argument(
+        "--contributor-pass",
+        help="Contributor pass for X-Goldbach-Auth (or GOLDBACH_AUTH_PASS / cached `goldbach_cli.py auth` pass)",
+    )
     p.add_argument("--unix-socket", help="Direct Unix domain socket path on server host")
     sub = p.add_subparsers(dest="cmd", required=True)
 
