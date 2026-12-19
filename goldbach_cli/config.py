@@ -269,6 +269,27 @@ def authenticated_login():
         return command(*args)
 
 
+def workspace_gaps(*, include_goldbach=True):
+    """Read catalogue files in the proof checkout, independently of the CLI install."""
+    current = Path.cwd()
+    root = next((p for p in (current, *current.parents) if (p / ".git").exists()), current)
+    for name in (("gaps", "problems") if include_goldbach else ("problems",)):
+        try:
+            document = json.loads((root / "research" / (name + ".json")).read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, RecursionError):
+            continue
+        if not isinstance(document, dict):
+            continue
+        records = {"goldbach": document} if name == "gaps" else document
+        for slug, config in records.items():
+            if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug) or not isinstance(config, dict):
+                continue
+            if isinstance(config.get("gaps"), list):
+                for task in config["gaps"]:
+                    if isinstance(task, dict):
+                        yield slug, task
+
+
 def infer_problem_for_gap(requested, problem, *, fallback="goldbach"):
     if problem is not None:
         return problem
@@ -277,19 +298,7 @@ def infer_problem_for_gap(requested, problem, *, fallback="goldbach"):
     generated = re.fullmatch(r"L-([a-z0-9]+(?:-[a-z0-9]+)*)-cut-[0-9a-f]{24}", requested)
     if generated:
         return generated[1]
-    # The CLI and proof repository are separate checkouts.
-    problems_file = Path.cwd() / "research" / "problems.json"
-    if problems_file.is_file():
-        try:
-            problems = json.loads(problems_file.read_text(encoding="utf-8"))
-            for slug, config in problems.items():
-                if re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug) and any(
-                    task["id"] == requested for task in config.get("gaps", ())
-                ):
-                    return slug
-        except (OSError, ValueError, AttributeError, KeyError, TypeError):
-            pass
-    return fallback
+    return next((slug for slug, task in workspace_gaps(include_goldbach=False) if task.get("id") == requested), fallback)
 
 
 TELEMETRY_FIELDS = ("reasoning_effort", "token_usage", "task_time_ms")

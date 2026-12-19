@@ -60,15 +60,11 @@ def catalogue_status(problem, cache_dir):
                      for i, (ident, generated, digest) in enumerate(manifest)]}
 
 
-def resolve_task_problem(ident, problem=None):
-    """Use the requested desk or local catalogue first. Never guess a dynamic slug from a task prefix."""
-    known = infer_problem_for_gap(ident, problem, fallback=None)
-    if known is not None:
-        return known
+def task_detail(ident, hint):
+    """Resolve an exact task ID once, including desks with ambiguous or multi-part slugs."""
     from types import SimpleNamespace
     from . import v3_control
 
-    hint = f"Could not determine the desk for {ident}. Pass --problem DESK from the task listing."
     if not isinstance(ident, str) or not GAP_ID.fullmatch(ident):
         raise SystemExit(hint)
     client = v3_control.build_client(SimpleNamespace(url=SITE))
@@ -80,7 +76,16 @@ def resolve_task_problem(ident, problem=None):
     if (not isinstance(slug, str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug)
             or result.get("id") != ident):
         raise SystemExit(hint)
-    return slug
+    return result
+
+
+def resolve_task_problem(ident, problem=None):
+    """Use the requested desk or local catalogue first. Never guess a dynamic slug from a task prefix."""
+    known = infer_problem_for_gap(ident, problem, fallback=None)
+    if known is not None:
+        return known
+    hint = f"Could not determine the desk for {ident}. Pass --problem DESK from the task listing."
+    return task_detail(ident, hint)["desk"]
 
 
 def list_tasks(problem, limit, *, ready_only=False, include_challenges=False, full_statement=False, compact=False):
