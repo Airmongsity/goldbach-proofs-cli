@@ -31,14 +31,16 @@ from .config import (
     COMPILE_PROFILES, DEFAULT_SITE, SITE, add_telemetry_arguments, site_name, submission_telemetry, utf8_stdio,
 )
 from .http_auth import LEGACY_SITES, load_latest_cached_contributor_pass
-from .lean_guard import FORBIDDEN_DECIDE_RE, check_source_guards, space_modulo
+from .lean_guard import (
+    BASE_IMPORTS, FORBIDDEN_DECIDE_RE, check_source_guards, import_allowed, parse_import_header, space_modulo,
+    strip_lean_comments,
+)
 from .proof_files import policy_limit, read_proof_source
 
 DEFAULT_URL = DEFAULT_SITE
 MAX_FULL_TASK_LIST_LIMIT = 50
 CLI_USER_AGENT = f"goldbach-proofs-cli-v3/{__version__}"
 
-IMPORT_LINE_RE = re.compile(r"^\s*import\s+([A-Za-z0-9_.]+)\s*$")
 THEOREM_DECL_RE = re.compile(r"(?m)^\s*(?:private\s+|protected\s+)?theorem\s+[A-Za-z0-9_'.]+")
 ALLOWED_ATTR_RE = re.compile(r"@\[(?:local\s+)?simp\]")
 ALLOWED_SET_OPTION_RE = re.compile(
@@ -380,6 +382,24 @@ def pack_gbdl_v2(files: dict[str, bytes]) -> bytes:
     return gzip.compress(bytes(buf), compresslevel=6)
 
 
+class VerifiedModules:
+    """Avoid a site-wide index fetch for Mathlib, task imports and local helpers."""
+
+    def __init__(self, client: Client):
+        self.client = client
+        self.index = None
+
+    def __contains__(self, name):
+        if not name.startswith("Conjectures."):
+            return False
+        if self.index is None:
+            try:
+                self.index = self.client.fetch_verified_imports()
+            except ApiError as exc:
+                raise SystemExit(f"Cannot check community import {name}: {exc}") from None
+        return name in self.index
+
+
 def local_preflight(
     files: dict[str, bytes],
     *,
@@ -387,19 +407,16 @@ def local_preflight(
     kind: str,
     task_imports: list[str],
     policy_doc: dict[str, Any],
-    verified_modules: set[str],
+    verified_modules: set[str] | VerifiedModules,
 ) -> list[str]:
     """Client-side preflight driven dynamically by GET /api/v1/policy."""
     errors: list[str] = []
-    max_file = int(policy_doc.get("max_file_bytes", 128 * 1024))
-    max_bundle = int(policy_doc.get("max_bundle_bytes", 16 * 1024 * 1024))
-    max_files = int(policy_doc.get("max_bundle_files", 128))
-    max_subdir_depth = int(policy_doc.get("max_subdir_depth", 3))
-    max_closure = int(policy_doc.get("max_outside_closure", 1024))
-    prefixes = tuple(
-        policy_doc.get("always_allowed_import_prefixes")
-        or ("Mathlib", "Main", "Statements", "Lib.", "New.", "ResearchSupport.Defs")
-    )
+    max_file = policy_limit(policy_doc, "max_file_bytes", 128 * 1024)
+    max_bundle = policy_limit(policy_doc, "max_bundle_bytes", 16 * 1024 * 1024)
+    max_files = policy_limit(policy_doc, "max_bundle_files", 128)
+    max_subdir_depth = policy_limit(policy_doc, "max_subdir_depth", 3, minimum=0)
+    max_closure = policy_limit(policy_doc, "max_outside_closure", 1024, minimum=0)
+    prefixes = policy_doc.get("always_allowed_import_prefixes") or BASE_IMPORTS
     # The server policy may only name native_decide. Include its Lean synonym.
     forbidden = policy_doc.get("forbidden_patterns") or []
     forb_re = re.compile("|".join([*forbidden, FORBIDDEN_DECIDE_RE.pattern]))
@@ -461,43 +478,16 @@ def local_preflight(
         if invis_re.search(text):
             errors.append(f"{relpath}: contains forbidden control/invisible chars")
 
-        in_header = True
-        in_block = False
-        for lineno, line in enumerate(text.splitlines(), start=1):
-            st = line.strip()
-            if in_block:
-                if "-/" in st:
-                    in_block = False
-                continue
-            if st.startswith("/-"):
-                if "-/" not in st[2:]:
-                    in_block = True
-                continue
-            if not st or st.startswith("--"):
-                continue
-            m = IMPORT_LINE_RE.match(line)
-            if m:
-                if not in_header:
-                    errors.append(f"{relpath}:{lineno}: import must be in file header")
-                else:
-                    mod = m.group(1)
-                    allowed = (
-                        mod in bundle_mods
-                        or mod in task_imp_set
-                        or mod in verified_modules
-                        or mod == "Mathlib"
-                        or mod.startswith("Mathlib.")
-                        or any((mod.startswith(p) if p.endswith(".") else mod == p) for p in prefixes)
-                        or ("ResearchSupport.GRH" in task_imp_set and mod.startswith("ResearchSupport.GRHSource."))
-                    )
-                    if not allowed:
-                        errors.append(f"{relpath}:{lineno}: import {mod!r} is not allowed")
-                    if cur_mod and mod in bundle_mods:
-                        local_imports[cur_mod].append(mod)
-                    if mod.startswith("Conjectures.") and mod not in bundle_mods:
-                        ext_community.add(mod)
-            else:
-                in_header = False
+        imports, header_errors = parse_import_header(text)
+        errors.extend(f"{relpath}:{number}: {message}" for number, message in header_errors)
+        for number, mod in imports:
+            if not import_allowed(mod, task_imports=task_imp_set, bundle_modules=bundle_mods,
+                                  verified_modules=verified_modules, prefixes=prefixes):
+                errors.append(f"{relpath}:{number}: import {mod!r} is not allowed")
+            if cur_mod and mod in bundle_mods:
+                local_imports[cur_mod].append(mod)
+            if mod.startswith("Conjectures.") and mod not in bundle_mods:
+                ext_community.add(mod)
 
         cleaned = opt_re.sub("", attr_re.sub("", text))
         hit = forb_re.search(cleaned)
@@ -512,10 +502,10 @@ def local_preflight(
                 forbidden_re=None,
             )
         )
-        if relpath == entry_file and not THEOREM_DECL_RE.search(text):
+        if relpath == entry_file and not THEOREM_DECL_RE.search(strip_lean_comments(text)):
             errors.append(f"{relpath}: missing theorem declaration")
 
-    if len(bundle_mods) > 1 and entry_file in files and Path(entry_file).parts[:1] == ("lean",):
+    if bundle_mods and entry_file in files and Path(entry_file).parts[:1] == ("lean",):
         entry_mod = ".".join(Path(entry_file).with_suffix("").parts[1:])
         reachable: dict[str, list[str]] = {}
         pending = [entry_mod]
@@ -643,7 +633,7 @@ def cmd_check(args: argparse.Namespace) -> None:
     client = build_client(args)
     prep = client.request("POST", "/api/v1/prepare", json_body={"task_id": args.task_id, "kind": args.kind})
     pol = client.request("GET", "/api/v1/policy")
-    verified = set(client.fetch_verified_imports().keys())
+    verified = VerifiedModules(client)
     files = collect_submission_files(Path(args.path), prep["target_file"], policy=pol)
     errs = local_preflight(
         files,
@@ -689,7 +679,7 @@ def cmd_submit(args: argparse.Namespace) -> None:
     files = collect_submission_files(Path(args.path), prep["target_file"], policy=pol)
 
     if not args.skip_preflight:
-        verified = set(client.fetch_verified_imports())
+        verified = VerifiedModules(client)
         errs = local_preflight(
             files,
             entry_file=prep["target_file"],

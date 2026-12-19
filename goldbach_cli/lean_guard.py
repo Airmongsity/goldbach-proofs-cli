@@ -169,16 +169,48 @@ _GUARD_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 _GUARD_INVISIBLE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
 
 
-_GUARD_IMPORT_LINE = re.compile(r"^import ([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*)[ \t]*$")
+_GUARD_IMPORT_LINE = re.compile(r"^\s*(?:public\s+)?import\s+([A-Za-z0-9_.]+)\s*$")
+_GUARD_IMPORT_WORD = re.compile(r"^\s*(?:public\s+)?import\b")
+BASE_IMPORTS = ("Mathlib", "Main", "Statements", "Lib.", "New.", "ResearchSupport.Defs")
 
 
-_GUARD_IMPORT_WORD = re.compile(r"(?:^|[^A-Za-z0-9_])import(?:[^A-Za-z0-9_]|$)")
+def parse_import_header(text: str):
+    """Match the server's optional module header and skip nested comments, preserving line numbers."""
+    imports = []
+    errors = []
+    first_line = True
+    header = True
+    for number, line in enumerate(strip_lean_comments(text).splitlines(), 1):
+        if not line.strip():
+            continue
+        if first_line and line.strip() == "module":
+            first_line = False
+            continue
+        first_line = False
+        match = _GUARD_IMPORT_LINE.fullmatch(line)
+        if header and match:
+            imports.append((number, match.group(1)))
+        else:
+            header = False
+            if _GUARD_IMPORT_WORD.match(line):
+                errors.append((number, "malformed import or import outside the file header"))
+    return imports, errors
+
+
+def import_allowed(mod, *, task_imports, bundle_modules, verified_modules=(), prefixes=BASE_IMPORTS):
+    return (
+        mod in bundle_modules or mod in task_imports
+        or mod == "Mathlib" or mod.startswith("Mathlib.")
+        or any((mod.startswith(p) if p.endswith(".") else mod == p) for p in prefixes)
+        or ("ResearchSupport.GRH" in task_imports and mod.startswith("ResearchSupport.GRHSource."))
+        or mod in verified_modules
+    )
 
 
 _GUARD_THEOREM_LINE = re.compile(r"^\s*(?:@\[(?:local )?simp\] )?(?:(?:private|protected) )?theorem ")
 
 
-_COMMUNITY_MODULE = re.compile(r"Conjectures(?:\.[A-Z][A-Za-z0-9]*){2,}")
+_COMMUNITY_MODULE = re.compile(r"Conjectures(?:\.[A-Z][A-Za-z0-9_]*){2,}")
 
 
 BUNDLE_MAGIC = b"GBDL\x01"
@@ -214,39 +246,21 @@ def local_check_proof(lean_bytes, gap, repo_root, *, bundle_modules=(), require_
         raise SystemExit("REFUSED: the proof file holds invisible or direction-changing characters.")
 
     allowed = set(gap.get("imports") or ())
-    lines = text.split("\n")
-    idx = 0
-    while idx < len(lines):
-        line = lines[idx]
-        if line.strip() == "":
-            idx += 1
-            continue
-        match = _GUARD_IMPORT_LINE.match(line)
-        if not match:
-            break
-        mod = match.group(1)
-        # These grh_show_term namespaces are part of the pinned package, like Mathlib.
-        base_ok = mod in {"Mathlib", "Main", "Statements"} or mod.startswith(("Mathlib.", "Lib.", "New."))
-        listed_ok = mod in allowed or (
-            "ResearchSupport.GRH" in allowed and mod.startswith("ResearchSupport.GRHSource.")
-        )
-        if not (mod in bundle_modules or base_ok or listed_ok) and not (
+    imports, header_errors = parse_import_header(text)
+    if header_errors:
+        number, message = header_errors[0]
+        raise SystemExit(f"REFUSED: line {number}: {message}")
+    for number, mod in imports:
+        if not import_allowed(mod, task_imports=allowed, bundle_modules=bundle_modules) and not (
             _COMMUNITY_MODULE.fullmatch(mod)
             and mod != gap.get("module")
             and not (bundle_modules and mod.startswith(gap["module"] + "."))
             and _has_community_source(repo_root, mod)
         ):
             raise SystemExit(
-                f"REFUSED: line {idx + 1}: import {mod} is not allowed "
+                f"REFUSED: line {number}: import {mod} is not allowed "
                 "(use Mathlib, the pinned GRH modules, modules permitted by gap.imports, "
                 "or verified community modules on main)."
-            )
-        idx += 1
-
-    for rest_idx in range(idx, len(lines)):
-        if _GUARD_IMPORT_WORD.search(lines[rest_idx]):
-            raise SystemExit(
-                f'REFUSED: line {rest_idx + 1}: the word "import" appears after the import header lines.'
             )
 
     guard_errors = check_source_guards(
@@ -257,8 +271,9 @@ def local_check_proof(lean_bytes, gap, repo_root, *, bundle_modules=(), require_
     )
     if guard_errors:
         raise SystemExit("REFUSED: " + guard_errors[0])
-    if require_theorem and not any(_GUARD_THEOREM_LINE.match(line) for line in lines):
+    if require_theorem and not any(_GUARD_THEOREM_LINE.match(line) for line in strip_lean_comments(text).splitlines()):
         raise SystemExit("REFUSED: the file holds no theorem declaration.")
+    return [mod for _, mod in imports]
 
 
 def _has_community_source(repo_root, mod):
@@ -306,7 +321,7 @@ def read_submission_sources(repo_root, base, head, gap, kind):
     prefix = entry.removesuffix(".lean") + "/"
     for path, (_, mode, _, _, status) in changes.items():
         if (mode != "100644" or status != "A" or (path != entry and not path.startswith(prefix))
-                or not re.fullmatch(r"lean/(?:[A-Z][A-Za-z0-9]*/)*[A-Z][A-Za-z0-9]*\.lean", path)):
+                or not re.fullmatch(r"lean/(?:[A-Z][A-Za-z0-9_]*/)*[A-Z][A-Za-z0-9_]*\.lean", path)):
             raise SystemExit(f"Unexpected change in proof folder submission: {path!r}")
         if path != entry and path[len(prefix):].count("/") > MAX_SUBDIR_DEPTH:
             raise SystemExit(f"Helper subdirectory depth exceeds {MAX_SUBDIR_DEPTH}: {path!r}")
@@ -324,18 +339,9 @@ def read_submission_sources(repo_root, base, head, gap, kind):
                 f"Proof folder exceeds source size limits (128 KiB/file, 16 MiB total) or contains an empty file: {path}"
             )
         source = subprocess.check_output(["git", "cat-file", "blob", blob], cwd=repo_root)
-        local_check_proof(source, gap, repo_root, bundle_modules=modules, require_theorem=path == entry)
+        imports = local_check_proof(source, gap, repo_root, bundle_modules=modules, require_theorem=path == entry)
         mod = path.removeprefix("lean/").removesuffix(".lean").replace("/", ".")
-        local_imps = []
-        for raw_line in source.decode("utf-8").splitlines():
-            if raw_line.strip() == "":
-                continue
-            m = _GUARD_IMPORT_LINE.match(raw_line)
-            if not m:
-                break
-            if m.group(1) in modules:
-                local_imps.append(m.group(1))
-        imports_map[mod] = local_imps
+        imports_map[mod] = [other for other in imports if other in modules]
         sources[path] = source
 
     entry_mod = entry.removeprefix("lean/").removesuffix(".lean").replace("/", ".")

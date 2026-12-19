@@ -38,12 +38,12 @@ from typing import Any
 
 from .config import infer_problem_for_gap
 from .http_auth import desk
+from .lean_guard import parse_import_header
 
 DEFAULT_LECK_VERSION = "0.5.3"
 LECK_GITHUB_REPO = "Goldbach-Proofs/leck"
 ALLOWED_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 
-_IMPORT_LINE_RE = re.compile(r"^import ([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*)[ \t]*$")
 _GRH_IMPORT_RE = re.compile(r"^(?:Main|Statements|Lib(?:\.|$)|New(?:\.|$)|ResearchSupport\.GRH(?:$|Source\.))")
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
@@ -357,20 +357,12 @@ def discover_lake_olean_dirs(lean_dir: Path) -> list[Path]:
 
 
 def _parse_imports(lean_file: Path) -> list[str]:
-    imports: list[str] = []
     try:
         text = lean_file.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return imports
-    for raw in text.splitlines():
-        line = raw.rstrip("\r")
-        if line.strip() == "":
-            continue
-        m = _IMPORT_LINE_RE.match(line)
-        if not m:
-            break
-        imports.append(m.group(1))
-    return imports
+        return []
+    imports, _ = parse_import_header(text)
+    return [mod for _, mod in imports]
 
 
 def _is_baseline_module(mod: str) -> bool:

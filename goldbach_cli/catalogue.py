@@ -172,7 +172,8 @@ def matching_task(gap, expected, kind, problem):
 
 def template_text(gap, kind):
     """The stub `claim` writes for kinds that need a hand-written file."""
-    imports = ["Mathlib", *gap.get("imports", [])]
+    modules = gap.get("imports") or []
+    imports = dict.fromkeys(modules if "without-mathlib" in (gap.get("proof_flags") or ()) else ["Mathlib", *modules])
     header = "".join(f"import {name}\n" for name in imports)
     statement = "(" + space_modulo(gap["statement"]) + ")"
     binders = ""

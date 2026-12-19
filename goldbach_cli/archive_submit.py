@@ -29,16 +29,16 @@ from typing import Any
 from .config import SITE, authenticated_login, cli_command, infer_problem_for_gap, save, submission_telemetry
 from .direct_submission import register_direct
 from .http_auth import NoRedirect, _desk_response, desk, ensure_contributor_pass
-from .lean_guard import check_source_guards, space_modulo, upload_private_bytes
-
+from .lean_guard import (
+    BASE_IMPORTS, check_source_guards, import_allowed, parse_import_header, space_modulo, strip_lean_comments,
+    upload_private_bytes,
+)
 from .proof_files import (
     MAX_BUNDLE_BYTES, MAX_BUNDLE_FILES, MAX_FILE_BYTES, MAX_SUBDIR_DEPTH, policy_limit, read_proof_source,
 )
 
-ENTRY_PATH_RE = re.compile(r"^lean/Conjectures/[A-Z][A-Za-z0-9]*/[A-Z][A-Za-z0-9]*\.lean$")
-BUNDLE_PATH_RE = re.compile(r"^lean/Conjectures/[A-Z][A-Za-z0-9]*/[A-Z][A-Za-z0-9]*(?:/[A-Z][A-Za-z0-9]*)*\.lean$")
-IMPORT_LINE_RE = re.compile(r"^import ([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*)[ \t]*$")
-AFTER_IMPORT_RE = re.compile(r"(^|[^A-Za-z0-9_])import([^A-Za-z0-9_]|$)")
+ENTRY_PATH_RE = re.compile(r"^lean/Conjectures/[A-Z][A-Za-z0-9_]*/[A-Z][A-Za-z0-9_]*\.lean$")
+BUNDLE_PATH_RE = re.compile(r"^lean/Conjectures/[A-Z][A-Za-z0-9_]*/[A-Z][A-Za-z0-9_]*(?:/[A-Z][A-Za-z0-9_]*)*\.lean$")
 THM_DECL_RE = re.compile(r"^\s*(@\[(local )?simp\] )?((private|protected) )?theorem ")
 INVISIBLE_RE = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
 CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
@@ -99,6 +99,9 @@ def validate_bundle(
     max_bundle_files: int = MAX_BUNDLE_FILES,
     max_bundle_bytes: int = MAX_BUNDLE_BYTES,
     max_subdir_depth: int = MAX_SUBDIR_DEPTH,
+    task_imports=None,
+    verified_modules=(),
+    import_prefixes=BASE_IMPORTS,
 ) -> tuple[list[dict[str, Any]], str]:
     """Validate bundle structure, static Lean guards, statement match, and import DAG."""
     errors: list[str] = []
@@ -113,6 +116,7 @@ def validate_bundle(
     entry_mod = mod_of(entry)
     sub_mods = {mod_of(p): p for p in files}
     imports_map: dict[str, list[str]] = {}
+    allowed = set(task_imports or ())
 
     for rel in sorted(files):
         raw = files[rel]
@@ -143,29 +147,20 @@ def validate_bundle(
         if INVISIBLE_RE.search(text):
             errors.append(f"{rel}: contains invisible/bidi char")
 
-        lines = [ln.rstrip("\r") for ln in text.split("\n")]
-        imps: list[str] = []
-        idx = 0
-        while idx < len(lines):
-            ln = lines[idx]
-            if ln.strip() == "":
-                idx += 1
-                continue
-            mt = IMPORT_LINE_RE.match(ln)
-            if not mt:
-                break
-            imps.append(mt.group(1))
-            idx += 1
-        imports_map[mod_of(rel)] = imps
-
-        for k in range(idx, len(lines)):
-            if AFTER_IMPORT_RE.search(lines[k]):
-                errors.append(f"{rel}:{k + 1}: word 'import' after import header")
+        imports, header_errors = parse_import_header(text)
+        errors.extend(f"{rel}:{number}: {message}" for number, message in header_errors)
+        imports_map[mod_of(rel)] = [mod for _, mod in imports]
+        if task_imports is not None:
+            for number, mod in imports:
+                if not import_allowed(mod, task_imports=allowed, bundle_modules=sub_mods,
+                                      verified_modules=verified_modules, prefixes=import_prefixes):
+                    errors.append(f"{rel}:{number}: import {mod!r} is not allowed")
 
         errors.extend(check_source_guards(text, len(raw), label=rel, max_file_bytes=max_file_bytes))
         if rel == entry:
+            text = strip_lean_comments(text)
             theorems = 0
-            for ln in lines:
+            for ln in text.splitlines():
                 dm = THM_DECL_RE.match(ln)
                 if dm:
                     nm = re.match(r"^[A-Za-z][A-Za-z0-9_.]*", ln[dm.end():])
@@ -353,10 +348,15 @@ def submit_gap_archive(args: Any) -> int:
         raise SystemExit(f"{'v3' if args.v3_token else 'Desk'} {kind} target mismatch: "
                          f"expected {live_gap['module']} ({live_gap['file']}), got {module} ({entry})")
 
+    from .v3_control import Client, VerifiedModules
+
     manifest, source_sha256 = validate_bundle(
         files,
         entry,
         expected_statement=live_gap["statement"],
+        task_imports=live_gap.get("imports") or [],
+        verified_modules=VerifiedModules(Client(SITE)),
+        import_prefixes=policy.get("always_allowed_import_prefixes") or BASE_IMPORTS,
         max_file_bytes=int(policy.get("max_file_bytes", MAX_FILE_BYTES)),
         max_bundle_files=int(policy.get("max_bundle_files", MAX_BUNDLE_FILES)),
         max_bundle_bytes=int(policy.get("max_bundle_bytes", MAX_BUNDLE_BYTES)),
