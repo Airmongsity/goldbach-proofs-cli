@@ -27,6 +27,9 @@ def main():
             return result.stdout
 
         assert run(sys.executable, "-m", "goldbach_cli", "--version") == run(cli, "--version")
+        for name, mode in (("gb", "v3"), ("goldbach-mcp", "mcp")):
+            version = run(scripts / (name + suffix), "--version").split()[-1]
+            assert version == run(cli, "--version").split()[-1] == run(cli, mode, "--version").split()[-1]
         run(scripts / ("gb" + suffix), "--help")
         schemas = json.loads(run(scripts / ("goldbach-mcp" + suffix), "--list-tools"))
         assert schemas["tools"] and schemas == json.loads(run(cli, "mcp", "--list-tools"))

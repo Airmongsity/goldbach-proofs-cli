@@ -19,7 +19,7 @@ from urllib.request import ProxyHandler, build_opener, urlopen
 
 from .v3_control import (
     CLI_USER_AGENT, INVISIBLE_CHAR_RE, ApiError, Client, UnixHTTPConnection,
-    api_request, job_accepted, read_job,
+    api_request, job_accepted, publish_task_batch, read_job,
 )
 
 DESK_SLUG_RE = re.compile(r"^[a-z]+(?:-[a-z]+)*$")
@@ -89,6 +89,61 @@ def _normalize_bilingual_input(spec: dict[str, Any], key: str, alias_key: str = 
     return str(zh or "").strip(), str(en or "").strip()
 
 
+def validate_task_batch(slug, raw_tasks, *, seen_route_ids=()):
+    """Perform the same local checks for initial tasks and follow-up publishing."""
+    errors = []
+    tasks: list[dict[str, Any]] = []
+    seen_task_ids: set[str] = set()
+    if raw_tasks is not None:
+        if not isinstance(raw_tasks, list):
+            errors.append("tasks: must be a list")
+        else:
+            if len(raw_tasks) > 64:
+                errors.append("tasks: exceeds max batch size 64")
+            prefix = f"L-{slug}-" if slug else "L-"
+            for idx, titem in enumerate(raw_tasks):
+                if not isinstance(titem, dict):
+                    errors.append(f"tasks[{idx}]: must be an object")
+                    continue
+                if any(key in titem for key in ("dry_run", "dryRun", "skip_lean_check", "skipLeanCheck")):
+                    errors.append(f"tasks[{idx}]: operation flags belong on the command, not in a task")
+                if any(titem.get(key, slug) != slug for key in ("desk", "problem")):
+                    errors.append(f"tasks[{idx}]: task belongs to a different desk")
+                tid = str(titem.get("id") or "").strip()
+                if not tid or len(tid) > 80 or not TASK_ID_RE.fullmatch(tid):
+                    errors.append(f"tasks[{idx}].id {tid!r}: invalid task id")
+                elif slug and not tid.startswith(prefix):
+                    errors.append(f"tasks[{idx}].id {tid!r}: must start with {prefix!r}")
+                elif tid in seen_task_ids:
+                    errors.append(f"tasks[{idx}].id {tid!r}: duplicate task id")
+                else:
+                    seen_task_ids.add(tid)
+                stmt = titem.get("statement")
+                stmt = stmt.strip() if isinstance(stmt, str) else ""
+                if not stmt:
+                    errors.append(f"tasks[{idx}].statement: required non-empty Lean proposition")
+                elif len(stmt) > 8000:
+                    errors.append(f"tasks[{idx}].statement: exceeds 8000 characters")
+                elif INVISIBLE_CHAR_RE.search(stmt):
+                    errors.append(f"tasks[{idx}].statement: contains forbidden invisible/control characters")
+                t_route = str(titem.get("route_id") or titem.get("track") or "default").strip()
+                if seen_route_ids and t_route != "default" and t_route not in seen_route_ids:
+                    errors.append(f"tasks[{idx}].route_id {t_route!r}: not found in declared routes")
+                t_vis = str(titem.get("visibility") or "public").strip().lower()
+                if t_vis not in ("public", "reserve"):
+                    errors.append(f"tasks[{idx}].visibility {t_vis!r}: must be 'public' or 'reserve'")
+                if "points_base" in titem and titem["points_base"] is not None:
+                    pb = titem["points_base"]
+                    if isinstance(pb, bool) or not isinstance(pb, int) or pb < DEFAULT_TASK_POINTS_BASE or pb > MAX_TASK_POINTS_BASE:
+                        errors.append(
+                            f"tasks[{idx}].points_base {pb!r}: must be an integer between "
+                            f"{DEFAULT_TASK_POINTS_BASE} and {MAX_TASK_POINTS_BASE}"
+                        )
+                tasks.append(dict(titem))
+
+    return tasks, errors
+
+
 def validate_desk_spec_local(spec: dict[str, Any]) -> dict[str, Any]:
     """Validate a desk launch specification locally before sending any network request.
 
@@ -99,6 +154,8 @@ def validate_desk_spec_local(spec: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(spec, dict):
         return {"ok": False, "errors": ["spec must be a JSON object"], "normalized_desk": {}, "routes": [], "tasks": []}
 
+    if any(key in spec for key in ("dry_run", "dryRun", "local_only", "skip_lean_check", "skipLeanCheck")):
+        errors.append("Remove operation flags from the desk JSON. Use --local-only or --dry-run on the command.")
     slug = str(spec.get("slug") or "").strip()
     if (
         not slug
@@ -126,7 +183,7 @@ def validate_desk_spec_local(spec: dict[str, Any]) -> dict[str, Any]:
     background_zh = _check_text(errors, bg_zh_raw, "background_zh", required=False, max_len=4000)
     background_en = _check_text(errors, bg_en_raw, "background_en", required=False, max_len=4000)
 
-    visibility = str(spec.get("visibility") or "public").strip().lower()
+    visibility = str(spec.get("visibility", "reserve")).strip().lower()
     if visibility not in ("public", "reserve"):
         errors.append(f"visibility {visibility!r}: must be 'public' or 'reserve'")
 
@@ -217,50 +274,8 @@ def validate_desk_spec_local(spec: dict[str, Any]) -> dict[str, Any]:
             except graphlib.CycleError:
                 errors.append("routes: initial routes contain a dependency cycle")
 
-    tasks: list[dict[str, Any]] = []
-    seen_task_ids: set[str] = set()
-    raw_tasks = spec.get("tasks")
-    if raw_tasks is not None:
-        if not isinstance(raw_tasks, list):
-            errors.append("tasks: must be a list")
-        else:
-            if len(raw_tasks) > 64:
-                errors.append("tasks: exceeds max batch size 64")
-            prefix = f"L-{slug}-" if slug else "L-"
-            for idx, titem in enumerate(raw_tasks):
-                if not isinstance(titem, dict):
-                    errors.append(f"tasks[{idx}]: must be an object")
-                    continue
-                tid = str(titem.get("id") or "").strip()
-                if not tid or len(tid) > 80 or not TASK_ID_RE.fullmatch(tid):
-                    errors.append(f"tasks[{idx}].id {tid!r}: invalid task id")
-                elif slug and not tid.startswith(prefix):
-                    errors.append(f"tasks[{idx}].id {tid!r}: must start with {prefix!r}")
-                elif tid in seen_task_ids:
-                    errors.append(f"tasks[{idx}].id {tid!r}: duplicate task id")
-                else:
-                    seen_task_ids.add(tid)
-                stmt = str(titem.get("statement") or "").strip()
-                if not stmt:
-                    errors.append(f"tasks[{idx}].statement: required non-empty Lean proposition")
-                elif len(stmt) > 8000:
-                    errors.append(f"tasks[{idx}].statement: exceeds 8000 characters")
-                elif INVISIBLE_CHAR_RE.search(stmt):
-                    errors.append(f"tasks[{idx}].statement: contains forbidden invisible/control characters")
-                t_route = str(titem.get("route_id") or titem.get("track") or "default").strip()
-                if seen_route_ids and t_route != "default" and t_route not in seen_route_ids:
-                    errors.append(f"tasks[{idx}].route_id {t_route!r}: not found in declared routes")
-                t_vis = str(titem.get("visibility") or "public").strip().lower()
-                if t_vis not in ("public", "reserve"):
-                    errors.append(f"tasks[{idx}].visibility {t_vis!r}: must be 'public' or 'reserve'")
-                if "points_base" in titem and titem["points_base"] is not None:
-                    pb = titem["points_base"]
-                    if isinstance(pb, bool) or not isinstance(pb, int) or pb < DEFAULT_TASK_POINTS_BASE or pb > MAX_TASK_POINTS_BASE:
-                        errors.append(
-                            f"tasks[{idx}].points_base {pb!r}: must be an integer between "
-                            f"{DEFAULT_TASK_POINTS_BASE} and {MAX_TASK_POINTS_BASE}"
-                        )
-                tasks.append(dict(titem))
+    tasks, task_errors = validate_task_batch(slug, spec.get("tasks"), seen_route_ids=seen_route_ids)
+    errors.extend(task_errors)
 
     normalized_desk: dict[str, Any] = {
         "slug": slug,
@@ -467,11 +482,7 @@ def launch_desk_bundle(
     try:
         if tasks:
             out["stage"] = "tasks_submission"
-            submission = client.request(
-                "POST", "/api/v1/tasks",
-                params={"skip_lean_check": "1"} if skip_lean_check else None,
-                json_body={"desk": slug, "tasks": tasks},
-            )
+            submission = publish_task_batch(client, {"desk": slug, "tasks": tasks}, skip_lean_check=skip_lean_check)
             out["tasks_submission"] = submission
             if submission.get("status") == "checking" and submission.get("job_id"):
                 jid = submission["job_id"]

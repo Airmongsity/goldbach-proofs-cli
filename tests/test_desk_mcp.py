@@ -6,7 +6,7 @@ import io
 import json
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -266,6 +266,107 @@ class DeskOutcomesTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "different desk"):
                 v3_control.main(["task", "add", "--desk", "other", "--file", str(path)])
             self.client.request.assert_not_called()
+
+
+class PublicationParityTests(unittest.TestCase):
+    def setUp(self):
+        self.client = MagicMock()
+        self.server = mcp_server.GoldbachMcpServer(self.client)
+        self.task = _sample_spec()["tasks"][0]
+        self.ident = self.task["id"]
+        self.path = f"/api/v1/tasks/{self.ident}"
+
+    def test_visibility_defaults_to_reserve_unless_explicitly_public(self):
+        spec = _sample_spec()
+        spec.pop("tasks")
+        spec.pop("visibility")
+        self.assertEqual(desks.validate_desk_spec_local(spec)["normalized_desk"]["visibility"], "reserve")
+        for visibility in ("reserve", "public"):
+            data = spec if visibility == "reserve" else {**spec, "visibility": "public"}
+            for tool in ("goldbach_create_desk", "goldbach_launch_desk_bundle"):
+                self.client.request.return_value = {"slug": "collatz-lab", "visibility": visibility}
+                if tool == "goldbach_launch_desk_bundle":
+                    data = {**data, "verify_live": False}
+                error, result = self.server.call_tool(tool, data)
+                self.assertFalse(error, result)
+                self.assertEqual(self.client.request.call_args.kwargs["json_body"]["visibility"], visibility)
+
+    def test_mixed_modes_never_silently_ignore_task_fields(self):
+        with patch.object(v3_control, "build_client", return_value=self.client), tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "batch.json"
+            path.write_text(json.dumps({"desk": "collatz-lab", "tasks": [self.task]}), encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "--file"):
+                v3_control.main(["task", "add", "--file", str(path), "--statement", "False"])
+            path.write_text(json.dumps({"dry_run": True, "tasks": [self.task]}), encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "--dry-run"):
+                v3_control.main(["desk", "launch", "--tasks-file", str(path)])
+            self.client.request.assert_not_called()
+
+    def test_desk_invalid_or_unconfirmed_preview_is_not_success(self):
+        spec = _sample_spec()
+        spec.pop("tasks")
+        self.client.request.return_value = {"slug": "collatz-lab", "visibility": "public"}
+        for tool, args in (("goldbach_validate_desk_spec", spec), ("goldbach_create_desk", spec),
+                           ("goldbach_create_desk", {**spec, "dry_run": True})):
+            error, result = self.server.call_tool(tool, args)
+            self.assertTrue(error, result)
+            self.assertEqual(result["error"], "invalid_receipt")
+        self.assertFalse(desks.validate_desk_spec_local({**spec, "dry_run": True})["ok"])
+
+    def test_mcp_rejects_missing_nested_fields_and_ambiguous_write_controls(self):
+        for item in ({}, {"id": self.ident}, {**self.task, "statement": " "}, {**self.task, "desk": "wrong"},
+                     {**self.task, "dry_run": True}, {**self.task, "id": "L-other-case"}):
+            error, result = self.server.call_tool("goldbach_publish_tasks", {"desk": "collatz-lab", "tasks": [item]})
+            self.assertTrue(error, result)
+            self.assertEqual(result["error"], "invalid_arguments")
+        self.client.request.assert_not_called()
+
+    def test_only_confirmed_receipts_report_task_preview_or_publication(self):
+        args = {"desk": "collatz-lab", "tasks": [self.task]}
+        preview = {"ok": True, "dry_run": True, "validated": 1}
+        published = {"status": "published", "tasks": [{"id": self.ident}]}
+        for dry, response, success in (
+            (True, preview, True), (True, published, False), (True, {**preview, "validated": 0}, False),
+            (False, preview, False), (False, published, True), (False, {"status": "checking"}, False),
+            (False, {"status": "checking", "job_id": "job_demo"}, True),
+            (False, {"status": "published", "tasks": [{"id": "L-other"}]}, False),
+        ):
+            self.client.request.return_value = response
+            error, result = self.server.call_tool("goldbach_publish_tasks", {**args, "dry_run": dry})
+            self.assertEqual(not error, success, result)
+            if not success:
+                self.assertEqual(result["error"], "invalid_receipt")
+
+    def test_cli_and_mcp_preserve_omitted_language_with_one_read(self):
+        current = {"id": self.ident, "brief": {"zh": "旧", "en": "old"},
+                   "plain_statement": {"zh": "命题", "en": "previous"}}
+        self.client.request.side_effect = [current, {"id": self.ident}] * 2
+        with patch.object(v3_control, "build_client", return_value=self.client), redirect_stdout(io.StringIO()):
+            v3_control.main(["task", "update", self.ident, "--brief-zh", "新"])
+        self.client.request.assert_called_with("PATCH", self.path, json_body={"brief": {"zh": "新", "en": "old"}})
+        args = {"task_id": self.ident, "brief": {"zh": "新"}, "plain_statement": {"en": "new statement"}}
+        error, result = self.server.call_tool("goldbach_update_task", args)
+        self.assertFalse(error, result)
+        self.client.request.assert_called_with(
+            "PATCH", self.path, json_body={"brief": {"zh": "新", "en": "old"},
+                                          "plain_statement": {"zh": "命题", "en": "new statement"}}
+        )
+        self.assertEqual(self.client.request.call_count, 4)
+        self.assertEqual(args["brief"], {"zh": "新"})
+
+    def test_no_empty_or_unverifiable_updates(self):
+        with patch.object(v3_control, "build_client", return_value=self.client), redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                v3_control.main(["task", "update", self.ident])
+        for tool, args in (("goldbach_update_task", {"task_id": self.ident, "brief": {}}),
+                           ("goldbach_update_desk", {"slug": "collatz-lab"})):
+            error, _ = self.server.call_tool(tool, args)
+            self.assertTrue(error)
+        self.client.request.assert_not_called()
+        self.client.request.return_value = {"id": "L-wrong", "brief": {}}
+        error, _ = self.server.call_tool("goldbach_update_task", {"task_id": self.ident, "brief": {"zh": "新"}})
+        self.assertTrue(error)
+        self.client.request.assert_called_once_with("GET", self.path)
 
 
 class McpServerTests(unittest.TestCase):

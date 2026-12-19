@@ -20,7 +20,7 @@ description: >-
 参考 [离线示例](examples/desk.json)，在用户工作区另存为 `desk.json`。示例路径相对本 skill。校验字段时保留以下约束。
 
 - `slug` 为不超过 32 字符的小写 ASCII 单词，用单个连字符分隔，不含数字，不能占用保留名。用 `v3 desk list --visibility all --json` 或 `goldbach_list_desks` 检查冲突，服务器预检作最终判断。
-- `title_zh/en`、`question_zh/en`、`summary_zh/en` 分别提供中英文字段，另需 `formula`。可加双语背景和 `materials`，来源链接要可核实。明确写 `visibility`，省略时可能直接公开。草稿用 `reserve`。
+- `title_zh/en`、`question_zh/en`、`summary_zh/en` 分别提供中英文字段，另需 `formula`。可加双语背景和 `materials`，来源链接要可核实。明确写 `visibility`，草稿用 `reserve`。本版 CLI 和 MCP 新建研究台默认保留，早期版本可能直接公开。
 - `routes` 至多 32 条，每条需唯一 `id`、`title_zh`、`title_en`。`feeds` 指向已声明的路线，不能成环。`tasks` 最多 64 条，题号以 `L-`、台名和连字符开头，检查 `route_id`、冻结的 Lean 命题、依赖、条件和双语解释。正式批量发题遵循研究流程的证据和复核要求。
 
 ```bash

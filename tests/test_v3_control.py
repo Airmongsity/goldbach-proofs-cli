@@ -166,7 +166,7 @@ class V3ControlTests(unittest.TestCase):
                 encoding="utf-8",
             )
             fake_client = MagicMock()
-            fake_client.request.return_value = {"status": "published", "tasks": [{"id": "L-goldbach-demo"}]}
+            fake_client.request.return_value = {"dry_run": True, "ok": True, "validated": 1}
             buf = io.StringIO()
             with (
                 patch("goldbach_cli.v3_control.build_client", return_value=fake_client),
@@ -185,7 +185,7 @@ class V3ControlTests(unittest.TestCase):
                 json_body={"desk": "goldbach", "tasks": [{"id": "L-goldbach-demo", "statement": "1 + 1 = 2"}]},
             )
             out = json.loads(buf.getvalue())
-            self.assertEqual(out["status"], "published")
+            self.assertTrue(out["dry_run"])
 
     def test_v3_task_move_visibility_delete_and_route_delete(self) -> None:
         fake_client = MagicMock()
@@ -200,11 +200,11 @@ class V3ControlTests(unittest.TestCase):
             )
 
             with redirect_stdout(io.StringIO()):
-                v3_control.main(["task", "visibility", "L-goldbach-x", "--visibility", "hidden", "--reason", "draft"])
+                v3_control.main(["task", "visibility", "L-goldbach-x", "--visibility", "reserve", "--reason", "draft"])
             fake_client.request.assert_called_with(
                 "POST",
                 "/api/v1/tasks/L-goldbach-x/visibility",
-                json_body={"visibility": "hidden", "reason": "draft"},
+                json_body={"visibility": "reserve", "reason": "draft"},
             )
 
             with redirect_stdout(io.StringIO()):

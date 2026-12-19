@@ -22,7 +22,7 @@ from urllib.parse import quote, urlsplit
 from . import __version__
 from .config import utf8_stdio
 from .desks import launch_desk_bundle, validate_desk_spec_local, verify_desk_live
-from .v3_control import ApiError, Client, DEFAULT_URL, build_client
+from .v3_control import ApiError, Client, DEFAULT_URL, build_client, publish_task_batch, update_task_metadata
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
@@ -820,6 +820,9 @@ def _check_value(key, value, spec):
             if message:
                 return message
     if expected == "object":
+        for name in spec.get("required", ()):
+            if name not in value or (isinstance(value[name], str) and not value[name].strip()):
+                return f"{key}.{name} is required"
         for name, child in spec.get("properties", {}).items():
             if name in value:
                 message = _check_value(f"{key}.{name}", value[name], child)
@@ -929,11 +932,9 @@ class GoldbachMcpServer:
                     params={"dry_run": "1"},
                     json_body=local["normalized_desk"],
                 )
-                return False, {
-                    "ok": True,
-                    "local": local,
-                    "server_dry_run": server_res,
-                }
+                if server_res.get("ok") is not True or server_res.get("dry_run") is not True:
+                    return True, {"error": "invalid_receipt", "message": "Desk dry-run was not confirmed."}
+                return False, {"ok": True, "local": local, "server_dry_run": server_res}
 
             if name == "goldbach_create_desk":
                 dry_run = bool(args.pop("dry_run", False))
@@ -946,12 +947,20 @@ class GoldbachMcpServer:
                     params={"dry_run": "1"} if dry_run else None,
                     json_body=local["normalized_desk"],
                 )
+                expected = local["normalized_desk"]
+                if dry_run:
+                    confirmed = res.get("ok") is True and res.get("dry_run") is True
+                else:
+                    confirmed = res.get("slug") == expected["slug"] and res.get("visibility") == expected["visibility"]
+                if not confirmed:
+                    return True, {"error": "invalid_receipt", "message": "Inspect the desk before retrying.",
+                                  "slug": expected["slug"]}
                 return False, res
 
             if name == "goldbach_update_desk":
                 slug = str(args.pop("slug", "") or "").strip()
-                if not slug:
-                    return True, {"error": "invalid_arguments", "message": "slug is required"}
+                if not slug or not args:
+                    return True, {"error": "invalid_arguments", "message": "slug and an update field are required"}
                 res = self.client.request("PATCH", f"/api/v1/desks/{slug}", json_body=args)
                 return False, res
 
@@ -988,14 +997,9 @@ class GoldbachMcpServer:
                 tasks = args.get("tasks")
                 if not desk or not isinstance(tasks, list) or not tasks:
                     return True, {"error": "invalid_arguments", "message": "desk and non-empty tasks list are required"}
-                res = self.client.request(
-                    "POST",
-                    "/api/v1/tasks",
-                    params={
-                        "dry_run": "1" if args.get("dry_run") else "",
-                        "skip_lean_check": "1" if args.get("skip_lean_check") else "",
-                    },
-                    json_body={"desk": desk, "tasks": tasks},
+                res = publish_task_batch(
+                    self.client, {"desk": desk, "tasks": tasks},
+                    dry_run=args.get("dry_run", False), skip_lean_check=args.get("skip_lean_check", False),
                 )
                 return False, res
 
@@ -1003,7 +1007,7 @@ class GoldbachMcpServer:
                 task_id = str(args.pop("task_id", "") or "").strip()
                 if not task_id or not args:
                     return True, {"error": "invalid_arguments", "message": "task_id and at least one field are required"}
-                res = self.client.request("PATCH", f"/api/v1/tasks/{task_id}", json_body=args)
+                res = update_task_metadata(self.client, task_id, args)
                 return False, res
 
             if name == "goldbach_launch_desk_bundle":
@@ -1325,6 +1329,7 @@ def main(argv: list[str] | None = None, *, prog: str = "goldbach-mcp") -> None:
         prog=prog,
         description="Local stdio MCP server for Goldbach research desk launching & task publishing",
     )
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--url", help=f"Server URL (default: {DEFAULT_URL} or GB_URL)")
     parser.add_argument("--token", help="Bearer API token (or GB_TOKEN)")
     parser.add_argument("--contributor-pass", help="CLI contributor pass X-Goldbach-Auth (or GOLDBACH_AUTH_PASS / cached auth)")

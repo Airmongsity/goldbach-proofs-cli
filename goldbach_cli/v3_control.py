@@ -29,7 +29,7 @@ from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 from ._version import __version__
 from .config import (
-    COMPILE_PROFILES, DEFAULT_SITE, SITE, add_telemetry_arguments, site_name, submission_telemetry, utf8_stdio,
+    COMPILE_PROFILES, DEFAULT_SITE, GAP_ID, SITE, add_telemetry_arguments, site_name, submission_telemetry, utf8_stdio,
 )
 from .http_auth import LEGACY_SITES, load_latest_cached_contributor_pass
 from .lean_guard import (
@@ -872,9 +872,43 @@ def read_json_file(filename):
         raise SystemExit(f"Cannot read JSON from {filename}: {exc}") from None
 
 
+def publish_task_batch(client, payload, *, dry_run=False, skip_lean_check=False):
+    """Reject invalid batches before any write, and require a matching server receipt."""
+    from .desks import validate_task_batch
+
+    desk = payload.get("desk") or payload.get("problem") or "goldbach"
+    if not isinstance(desk, str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", desk):
+        raise ApiError(0, "invalid_arguments", "Provide a desk slug from the task listing.")
+    tasks, errors = validate_task_batch(desk, payload.get("tasks", [payload]))
+    if errors or not tasks:
+        raise ApiError(0, "invalid_arguments", " / ".join(errors[:5]) or "Provide at least one task.")
+    res = client.request(
+        "POST", "/api/v1/tasks", json_body=payload,
+        params={"skip_lean_check": "1" if skip_lean_check else "", "dry_run": "1" if dry_run else ""},
+    )
+    if dry_run:
+        confirmed = (res.get("ok") is True and res.get("dry_run") is True
+                     and type(res.get("validated")) is int and res["validated"] == len(tasks))
+    elif res.get("status") == "checking":
+        confirmed = (isinstance(res.get("job_id"), str) and re.fullmatch(r"[A-Za-z0-9_-]+", res["job_id"])
+                     and res.get("count", len(tasks)) == len(tasks))
+    else:
+        rows = res.get("tasks")
+        confirmed = (res.get("status") == "published" and isinstance(rows, list) and len(rows) == len(tasks)
+                     and all(isinstance(row, dict) and isinstance(row.get("id"), str) for row in rows)
+                     and {row["id"] for row in rows} == {task["id"] for task in tasks})
+    if not confirmed:
+        verb = "preview" if dry_run else "publication"
+        raise ApiError(200, "invalid_receipt", f"Unconfirmed task {verb}. Inspect {desk} before retrying.")
+    return res
+
+
 def cmd_task_add(args: argparse.Namespace) -> None:
     client = build_client(args)
     if args.file:
+        if any((args.id, args.route, args.statement, args.zh, args.en, args.brief_zh, args.brief_en, args.source,
+                args.program, args.depends_on, args.imports, args.role)):
+            raise SystemExit("Do not combine --file with individual task fields. Edit the file or omit --file.")
         payload = read_json_file(args.file)
         if isinstance(payload, list):
             payload = {"tasks": payload}
@@ -888,7 +922,9 @@ def cmd_task_add(args: argparse.Namespace) -> None:
         if "tasks" in payload and (not isinstance(payload["tasks"], list) or not payload["tasks"]
                                    or not all(isinstance(t, dict) for t in payload["tasks"])):
             raise SystemExit("Expected a non-empty tasks array of objects.")
-        if "dry_run" in payload or "skip_lean_check" in payload:
+        if payload.get("desk") and payload.get("problem") and payload["desk"] != payload["problem"]:
+            raise SystemExit("Conflicting desk and problem in the task file.")
+        if any(key in payload for key in ("dry_run", "dryRun", "skip_lean_check", "skipLeanCheck")):
             raise SystemExit("Remove dry_run and skip_lean_check from the JSON. Use explicit CLI flags.")
         if args.points_base is not None:
             if isinstance(payload.get("tasks"), list):
@@ -915,19 +951,9 @@ def cmd_task_add(args: argparse.Namespace) -> None:
             **({"points_base": args.points_base} if args.points_base is not None else {}),
         }
 
-    res = client.request(
-        "POST",
-        "/api/v1/tasks",
-        params={
-            "skip_lean_check": "1" if args.skip_lean_check else "",
-            "dry_run": "1" if args.dry_run else "",
-        },
-        json_body=payload,
-    )
-    if args.wait and res.get("status") == "checking":
-        jid = res.get("job_id")
-        if not jid:
-            raise SystemExit("Task check returned no job ID. Inspect the desk before retrying.")
+    res = publish_task_batch(client, payload, dry_run=args.dry_run, skip_lean_check=args.skip_lean_check)
+    if args.wait and not args.dry_run and res.get("status") == "checking":
+        jid = res["job_id"]
         print(f"Task check queued. Resume with gb job {jid} --wait", file=sys.stderr)
         job = read_job(client, jid, wait=True)
         print(json.dumps(job, indent=2, ensure_ascii=False))
@@ -937,13 +963,43 @@ def cmd_task_add(args: argparse.Namespace) -> None:
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
+def update_task_metadata(client, task_id, patch):
+    """The server replaces each localized object. Preserve any omitted translation."""
+    path = f"/api/v1/tasks/{task_id}"
+    if not patch or not isinstance(task_id, str) or not GAP_ID.fullmatch(task_id):
+        raise ApiError(0, "invalid_arguments", "Provide a valid task ID and at least one field to update.")
+    patch = dict(patch)
+    partial = []
+    for field in ("brief", "plain_statement"):
+        if field not in patch:
+            continue
+        value = patch[field]
+        if (not isinstance(value, dict) or not value or value.keys() - {"zh", "en"}
+                or not all(isinstance(s, str) for s in value.values())):
+            raise ApiError(0, "invalid_arguments", f"Provide {field}.zh, {field}.en or both.")
+        if len(value) == 1:
+            partial.append(field)
+    if partial:
+        task = client.request("GET", path)
+        if task.get("id") != task_id:
+            raise ApiError(200, "invalid_response", "Task identity mismatch. No changes were sent.")
+        for field in partial:
+            current = task.get(field)
+            if not isinstance(current, dict) or not all(isinstance(s, str) for s in current.values()):
+                raise ApiError(200, "invalid_response", f"Could not verify the other translation of {field}. "
+                               "Supply both languages explicitly. No changes were sent.")
+            patch[field] = {**current, **patch[field]}
+    return client.request("PATCH", path, json_body=patch)
+
+
 def cmd_task_update(args: argparse.Namespace) -> None:
     client = build_client(args)
     patch: dict[str, Any] = {}
     if args.route is not None:
         patch["route_id"] = args.route
     if args.brief_zh is not None or args.brief_en is not None:
-        patch["brief"] = {"zh": args.brief_zh or "", "en": args.brief_en or ""}
+        patch["brief"] = {lang: value for lang, value in (("zh", args.brief_zh), ("en", args.brief_en))
+                          if value is not None}
     if args.imports is not None:
         patch["imports"] = [x.strip() for x in args.imports.split(",") if x.strip()]
     if args.depends_on is not None:
@@ -954,7 +1010,7 @@ def cmd_task_update(args: argparse.Namespace) -> None:
         patch["source"] = args.source
     if args.points_base is not None:
         patch["points_base"] = args.points_base
-    print(json.dumps(client.request("PATCH", f"/api/v1/tasks/{args.task_id}", json_body=patch), indent=2, ensure_ascii=False))
+    print(json.dumps(update_task_metadata(client, args.task_id, patch), indent=2, ensure_ascii=False))
 
 
 def cmd_task_close(args: argparse.Namespace) -> None:
@@ -1084,6 +1140,8 @@ def cmd_desk_create(args: argparse.Namespace) -> None:
     if args.tasks_file:
         raw_tasks = read_json_file(args.tasks_file)
         if isinstance(raw_tasks, dict):
+            if any(key in raw_tasks for key in ("dry_run", "dryRun", "skip_lean_check", "skipLeanCheck")):
+                raise SystemExit("Remove operation flags from --tasks-file. Pass --dry-run on the command.")
             task_desk = raw_tasks.get("desk") or raw_tasks.get("problem")
             if task_desk and task_desk != spec.get("slug"):
                 raise SystemExit("--tasks-file names a different desk than the launch slug.")
@@ -1132,7 +1190,7 @@ def cmd_desk_update(args: argparse.Namespace) -> None:
         if val is not None:
             patch[key] = val
     if args.materials_file:
-        patch["materials"] = json.loads(Path(args.materials_file).read_text(encoding="utf-8"))
+        patch["materials"] = read_json_file(args.materials_file)
     elif args.material:
         patch["materials"] = [_parse_pipe_material(m) for m in args.material]
     if not patch:
@@ -1297,6 +1355,7 @@ def cmd_hard_flag_restore(args: argparse.Namespace) -> None:
 
 def build_parser(*, prog: str = "gb") -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog=prog, description="Goldbach v3 Control-Plane (/api/v1/*) publishing & admin CLI")
+    p.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     p.add_argument("--url", help=f"Server URL (default: {DEFAULT_URL} or GB_URL)")
     p.add_argument("--token", help="Bearer API token (or GB_TOKEN)")
     p.add_argument(
@@ -1378,7 +1437,7 @@ def build_parser(*, prog: str = "gb") -> argparse.ArgumentParser:
     p_tadd = tsub.add_parser("add", help="Publish one or more tasks")
     p_tadd.add_argument("--file", help="JSON file containing single task or {desk, tasks:[...]}")
     p_tadd.add_argument("--desk", default="")
-    p_tadd.add_argument("--route", default="default")
+    p_tadd.add_argument("--route", help="Route for an inline task (default: default)")
     p_tadd.add_argument("--id", default="")
     p_tadd.add_argument("--statement", default="")
     p_tadd.add_argument("--zh", default="")
@@ -1395,8 +1454,8 @@ def build_parser(*, prog: str = "gb") -> argparse.ArgumentParser:
         type=int,
         help="Initial points base (default 1; publish up to 500, admin up to 100000; +1 per 3 min)",
     )
-    p_tadd.add_argument("--skip-lean-check", action="store_true")
-    p_tadd.add_argument("--dry-run", action="store_true")
+    p_tadd.add_argument("--skip-lean-check", action="store_true", help="Admin only: publish immediately without a Lean check")
+    p_tadd.add_argument("--dry-run", action="store_true", help="Validate with the server without creating a job or publishing")
     p_tadd.add_argument("--wait", action="store_true")
     p_tadd.set_defaults(func=cmd_task_add)
 
@@ -1426,7 +1485,7 @@ def build_parser(*, prog: str = "gb") -> argparse.ArgumentParser:
     p_tmov.add_argument("--desk", default="")
     p_tmov.add_argument("--route")
     p_tmov.add_argument("--program")
-    p_tmov.add_argument("--visibility", choices=("public", "hidden", "archived"))
+    p_tmov.add_argument("--visibility", choices=("public", "reserve"))
     p_tmov.add_argument("--depends-on")
     p_tmov.add_argument("--points-base", type=int)
     p_tmov.add_argument("--reason", default="")
@@ -1434,7 +1493,7 @@ def build_parser(*, prog: str = "gb") -> argparse.ArgumentParser:
 
     p_tvis = tsub.add_parser("visibility", help="Update task visibility (admin)")
     p_tvis.add_argument("task_id")
-    p_tvis.add_argument("--visibility", required=True, choices=("public", "hidden", "archived"))
+    p_tvis.add_argument("--visibility", required=True, choices=("public", "reserve"))
     p_tvis.add_argument("--reason", default="")
     p_tvis.set_defaults(func=cmd_task_visibility)
 
@@ -1471,7 +1530,7 @@ def build_parser(*, prog: str = "gb") -> argparse.ArgumentParser:
     p_dadd.add_argument("--material", action="append", help="Repeatable 'ZH|EN|URL' reference material")
     p_dadd.add_argument("--route", action="append", help="Repeatable 'ID|TITLE_ZH|TITLE_EN[|DESC_ZH|DESC_EN[|FEEDS]]'")
     p_dadd.add_argument("--tasks-file", help="Optional JSON file of initial tasks to publish onto the new desk")
-    p_dadd.add_argument("--visibility", choices=("public", "reserve"))
+    p_dadd.add_argument("--visibility", choices=("public", "reserve"), help="New desk visibility (default: reserve)")
     p_dadd.add_argument("--skip-lean-check", action="store_true")
     stage = p_dadd.add_mutually_exclusive_group()
     stage.add_argument("--local-only", action="store_true", help="Validate the bundle offline and exit")
