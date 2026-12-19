@@ -61,17 +61,18 @@ def check_base():
         return False
     print("%s GOLDBACH_BASE = %s" % (OK, b))
 
-    code, txt = _get("/api/v1/tasks?limit=1&status=all")
+    code, txt = _get("/api/v1/overview")
     if code != 200:
-        print("%s desk not reachable: GET /api/v1/tasks -> HTTP %s" % (BAD, code))
+        print("%s desk not reachable: GET /api/v1/overview -> HTTP %s" % (BAD, code))
         print("       %s" % txt[:200].replace("\n", " "))
         return False
     try:
         d = json.loads(txt)
-        total = d.get("total")
+        tasks_summary = d.get("tasks") if isinstance(d, dict) else None
+        total = tasks_summary.get("open") if isinstance(tasks_summary, dict) else None
     except Exception:                   # noqa: BLE001
         total = None
-    print("%s desk reachable; status=all reports total=%s" % (OK, total))
+    print("%s desk reachable; /api/v1/overview reports open_tasks=%s" % (OK, total))
 
     code2, _ = _get("/api/catalogue-status?view=compact")
     print("%s /api/catalogue-status -> HTTP %s" % (OK if code2 == 200 else WARN,

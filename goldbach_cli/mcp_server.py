@@ -553,7 +553,11 @@ TOOLS: list[dict[str, Any]] = [
                 "visibility": {"type": "string", "enum": ["public", "reserve", "all"], "default": "public"},
                 "ready_only": {"type": "boolean", "default": False},
                 "query": {"type": "string", "description": "Keyword search across task_id, statement, and metadata."},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30},
+                "summary": {
+                    "type": "boolean",
+                    "description": "Return lightweight summary fields (~9x smaller). Automatically enabled when limit > 50.",
+                },
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 30},
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
             },
             "additionalProperties": False,
@@ -651,7 +655,7 @@ TOOLS: list[dict[str, Any]] = [
         "name": "goldbach_verify_desk_live",
         "description": (
             "Verify that a launched desk is serving properly on /api/v1/desks/{slug}, "
-            "/problems/{slug}/?lang=zh, /problems/{slug}/?lang=en, /api/overview, and /api/tasks."
+            "/problems/{slug}/?lang=zh, /problems/{slug}/?lang=en, /api/overview, and /api/v1/tasks."
         ),
         "inputSchema": {
             "type": "object",
@@ -951,8 +955,14 @@ class GoldbachMcpServer:
             if name == "goldbach_list_tasks":
                 raw_lim = args.get("limit")
                 raw_off = args.get("offset")
-                limit = max(1, min(100, int(30 if raw_lim is None else raw_lim)))
+                raw_summary = args.get("summary")
+                limit = max(1, min(200, int(30 if raw_lim is None else raw_lim)))
                 offset = max(0, int(0 if raw_off is None else raw_off))
+                if raw_summary is False:
+                    use_summary = False
+                    limit = min(50, limit)
+                else:
+                    use_summary = bool(raw_summary) or (limit > 50)
                 params = {
                     "desk": args.get("desk") or None,
                     "status": args.get("status") or "open",
@@ -962,6 +972,8 @@ class GoldbachMcpServer:
                     "limit": limit,
                     "offset": offset,
                 }
+                if use_summary:
+                    params["summary"] = "1"
                 res = self.client.request("GET", "/api/v1/tasks", params=params)
                 if isinstance(res, dict):
                     res = _attach_pagination(res, items_key="tasks", entity="tasks", limit=limit, offset=offset)

@@ -267,6 +267,112 @@ class V3ControlTests(unittest.TestCase):
         self.assertEqual(out.count("OK ModA"), 1)
         self.assertEqual(out.count("OK ModB"), 1)
 
+    def test_v3_tasks_auto_enables_summary_when_limit_gt_50(self) -> None:
+        fake_client = MagicMock()
+        fake_client.request.return_value = {
+            "total": 1,
+            "limit": 100,
+            "offset": 0,
+            "tasks": [{"id": "L-goldbach-demo", "desk": "goldbach", "points": 10, "readiness": "ready"}],
+        }
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with (
+            patch.object(v3_control, "build_client", return_value=fake_client),
+            redirect_stdout(out_buf),
+            redirect_stderr(err_buf),
+        ):
+            v3_control.main(["tasks", "--desk", "goldbach", "--limit", "100"])
+        self.assertIn("summary", fake_client.request.call_args.kwargs["params"])
+        self.assertEqual(fake_client.request.call_args.kwargs["params"]["summary"], "1")
+        self.assertIn("automatically enables --summary", err_buf.getvalue())
+        self.assertIn("L-goldbach-demo", out_buf.getvalue())
+
+    def test_fetch_verified_imports_uses_etag_and_reuses_cache_on_304(self) -> None:
+        import gzip as _gzip
+        from urllib.error import HTTPError as _HTTPError
+
+        sample = {"Conjectures.Demo": "a" * 64}
+        gz = _gzip.compress(json.dumps(sample).encode("utf-8"))
+
+        resp_200 = MagicMock()
+        resp_200.__enter__.return_value.status = 200
+        resp_200.__enter__.return_value.headers = {"Content-Encoding": "gzip", "ETag": '"ETAG_V1"'}
+        resp_200.__enter__.return_value.read.return_value = gz
+
+        err_304 = _HTTPError(
+            "https://test.example/verified-imports.json",
+            304,
+            "Not Modified",
+            {"ETag": '"ETAG_V1"'},
+            io.BytesIO(b""),
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            client = v3_control.Client("https://test.example", token="gb_tok")
+            with patch.object(v3_control, "urlopen", side_effect=[resp_200, err_304]) as mock_open:
+                first = client.fetch_verified_imports(cache_dir=cdir)
+                second = client.fetch_verified_imports(cache_dir=cdir)
+            self.assertEqual(first, sample)
+            self.assertEqual(second, sample)
+            self.assertEqual(mock_open.call_count, 2)
+            req2 = mock_open.call_args_list[1].args[0]
+            self.assertEqual(req2.get_header("If-none-match"), '"ETAG_V1"')
+            self.assertEqual(req2.get_header("Accept-encoding"), "gzip")
+
+    def test_catalogue_list_tasks_migrates_to_authenticated_v1_tasks(self) -> None:
+        from goldbach_cli import catalogue
+
+        no_tok = v3_control.Client("https://test.example", token="")
+        with patch.object(v3_control, "build_client", return_value=no_tok):
+            with self.assertRaisesRegex(ValueError, "/api/v1/tasks"):
+                catalogue.list_tasks("goldbach", 10)
+
+        fake_client = MagicMock()
+        fake_client.token = "gb_valid"
+        fake_client.request.return_value = {
+            "total": 1,
+            "limit": 100,
+            "offset": 0,
+            "tasks": [{"id": "L-goldbach-1", "desk": "goldbach", "points": 5, "readiness": "ready"}],
+        }
+        with patch.object(v3_control, "build_client", return_value=fake_client):
+            res = catalogue.list_tasks("goldbach", 100, compact=True)
+        self.assertEqual(res["problem"], "goldbach")
+        self.assertEqual(res["available"], 1)
+        self.assertEqual(res["tasks"][0]["id"], "L-goldbach-1")
+        call_kwargs = fake_client.request.call_args.kwargs
+        self.assertEqual(call_kwargs["params"]["summary"], "1")
+        self.assertEqual(call_kwargs["params"]["desk"], "goldbach")
+
+    def test_verify_desk_live_probes_v1_tasks_summary_with_auth(self) -> None:
+        from goldbach_cli import desks
+
+        fake_client = MagicMock()
+        fake_client.base_url = "https://www.goldbach.tech"
+        fake_client.token = "gb_valid"
+        fake_client.unix_socket = ""
+        fake_client.request.return_value = {
+            "slug": "erdos",
+            "visibility": "public",
+            "title_zh": "埃尔德什",
+            "title_en": "Erdos",
+            "routes": [],
+        }
+        probed_paths: list[str] = []
+
+        def fake_probe(client, path, **kwargs):
+            probed_paths.append(path)
+            if "api/" in path:
+                return 200, "application/json", b'{"tasks":[]}'
+            return 200, "text/html", "<html>site.css 埃尔德什 Erdos</html>".encode("utf-8")
+
+        with patch.object(desks, "_http_probe", side_effect=fake_probe):
+            res = desks.verify_desk_live(fake_client, "erdos")
+        self.assertTrue(res["ok"])
+        self.assertIn("/api/v1/tasks?desk=erdos&limit=5&summary=1", probed_paths)
+        self.assertFalse(any(p.endswith("/api/tasks") or "/api/tasks?" in p for p in probed_paths))
+
 
 if __name__ == "__main__":
     unittest.main()

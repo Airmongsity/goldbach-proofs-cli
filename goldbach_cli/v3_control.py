@@ -29,6 +29,8 @@ from .config import COMPILE_PROFILES, add_telemetry_arguments, submission_teleme
 from .lean_guard import FORBIDDEN_DECIDE_RE, check_source_guards, space_modulo
 
 DEFAULT_URL = "https://www.goldbach.tech"
+MAX_FULL_TASK_LIST_LIMIT = 50
+CLI_USER_AGENT = "goldbach-proofs-cli-v3/2.11"
 
 IMPORT_LINE_RE = re.compile(r"^\s*import\s+([A-Za-z0-9_.]+)\s*$")
 THEOREM_DECL_RE = re.compile(r"(?m)^\s*(?:private\s+|protected\s+)?theorem\s+[A-Za-z0-9_'.]+")
@@ -118,7 +120,7 @@ class Client:
             if clean_params:
                 path = f"{path}?{urlencode(clean_params)}"
         headers: dict[str, str] = {
-            "User-Agent": "goldbach-proofs-cli-v3/2.9",
+            "User-Agent": CLI_USER_AGENT,
             "Accept-Encoding": "gzip",
         }
         if self.token:
@@ -198,14 +200,118 @@ class Client:
                 parsed = None
         if status >= 400:
             if isinstance(parsed, dict):
+                msg = str(
+                    parsed.get("message")
+                    or parsed.get("hint")
+                    or parsed.get("reason")
+                    or raw.decode("utf-8", "replace")
+                )
+                if parsed.get("hint") and parsed.get("message") and parsed["hint"] not in msg:
+                    msg = f"{msg} ({parsed['hint']})"
                 raise ApiError(
                     status,
                     str(parsed.get("error", "http_error")),
-                    str(parsed.get("message") or parsed.get("reason") or raw.decode("utf-8", "replace")),
+                    msg,
                     parsed.get("details"),
                 )
             raise ApiError(status, "http_error", raw.decode("utf-8", "replace")[:400])
         return parsed if parsed is not None else raw
+
+    def fetch_verified_imports(self, *, cache_dir: Path | None = None, timeout: float = 60.0) -> dict[str, str]:
+        """Fetch /verified-imports.json with gzip + ETag/If-None-Match disk cache (304 & 302 CDN aware)."""
+        cdir = cache_dir or (
+            Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "goldbach" / "verified-imports-v1"
+        )
+        key = hashlib.sha256((self.unix_socket or self.base_url).encode("utf-8")).hexdigest()[:16]
+        data_file = cdir / f"{key}.json"
+        meta_file = cdir / f"{key}.etag"
+
+        cached_data: dict[str, str] | None = None
+        cached_etag = ""
+        try:
+            if data_file.is_file() and meta_file.is_file():
+                raw_etag = meta_file.read_text(encoding="utf-8").strip()
+                if raw_etag:
+                    loaded = json.loads(data_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        cached_data = loaded
+                        cached_etag = raw_etag
+        except (OSError, ValueError):
+            cached_data = None
+            cached_etag = ""
+
+        headers: dict[str, str] = {
+            "User-Agent": CLI_USER_AGENT,
+            "Accept-Encoding": "gzip",
+        }
+        if cached_etag:
+            headers["If-None-Match"] = cached_etag
+
+        path = "/verified-imports.json"
+        status = 0
+        raw = b""
+        cenc = ""
+        resp_etag = ""
+        if self.unix_socket:
+            conn = UnixHTTPConnection(self.unix_socket, timeout=timeout)
+            try:
+                conn.request("GET", path, headers=headers)
+                resp = conn.getresponse()
+                status = resp.status
+                raw = resp.read()
+                cenc = resp.getheader("Content-Encoding") or ""
+                resp_etag = (resp.getheader("ETag") or "").strip()
+            finally:
+                conn.close()
+        else:
+            url = self.base_url + path
+            req = Request(url, headers=headers, method="GET")
+            host = urlparse(url).hostname or ""
+            opener = build_opener(ProxyHandler({})) if host in ("127.0.0.1", "localhost", "::1") else None
+            try:
+                ctx = opener.open(req, timeout=timeout) if opener else urlopen(req, timeout=timeout)
+                with ctx as resp:
+                    status = resp.status
+                    raw = resp.read()
+                    cenc = resp.headers.get("Content-Encoding") or ""
+                    resp_etag = (resp.headers.get("ETag") or "").strip()
+            except HTTPError as err:
+                status = err.code
+                raw = err.read()
+                cenc = (err.headers.get("Content-Encoding") or "") if err.headers else ""
+                resp_etag = (err.headers.get("ETag") or "").strip() if err.headers else ""
+            except URLError as err:
+                raise SystemExit(f"Connection failed ({url}): {err.reason}")
+
+        if status == 304 and cached_data is not None:
+            if resp_etag and resp_etag != cached_etag:
+                try:
+                    cdir.mkdir(parents=True, exist_ok=True)
+                    meta_file.write_text(resp_etag, encoding="utf-8")
+                except OSError:
+                    pass
+            return cached_data
+
+        if raw and cenc.strip().lower() == "gzip":
+            try:
+                raw = gzip.decompress(raw)
+            except OSError:
+                pass
+
+        if status >= 400:
+            raise ApiError(status, "http_error", raw.decode("utf-8", "replace")[:400])
+
+        parsed = json.loads(raw.decode("utf-8")) if raw else {}
+        if not isinstance(parsed, dict):
+            return {}
+        if resp_etag:
+            try:
+                cdir.mkdir(parents=True, exist_ok=True)
+                data_file.write_text(json.dumps(parsed, separators=(",", ":")), encoding="utf-8")
+                meta_file.write_text(resp_etag, encoding="utf-8")
+            except OSError:
+                pass
+        return parsed
 
 
 def build_client(args: argparse.Namespace) -> Client:
@@ -468,18 +574,25 @@ def cmd_whoami(args: argparse.Namespace) -> None:
 
 def cmd_tasks(args: argparse.Namespace) -> None:
     client = build_client(args)
-    res = client.request(
-        "GET",
-        "/api/v1/tasks",
-        params={
-            "desk": args.desk,
-            "status": args.status,
-            "ready_only": "1" if args.ready else "",
-            "q": args.query,
-            "limit": args.limit,
-            "offset": args.offset,
-        },
-    )
+    use_summary = bool(getattr(args, "summary", False))
+    if args.limit > MAX_FULL_TASK_LIST_LIMIT and not use_summary:
+        use_summary = True
+        print(
+            f"Note: --limit {args.limit} > {MAX_FULL_TASK_LIST_LIMIT} automatically enables --summary "
+            "(~9x smaller). Use `gb show <task_id>` for full task details.",
+            file=sys.stderr,
+        )
+    params: dict[str, Any] = {
+        "desk": args.desk,
+        "status": args.status,
+        "ready_only": "1" if args.ready else "",
+        "q": args.query,
+        "limit": args.limit,
+        "offset": args.offset,
+    }
+    if use_summary:
+        params["summary"] = "1"
+    res = client.request("GET", "/api/v1/tasks", params=params)
     if args.json:
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return
@@ -520,7 +633,7 @@ def cmd_check(args: argparse.Namespace) -> None:
     client = build_client(args)
     prep = client.request("POST", "/api/v1/prepare", json_body={"task_id": args.task_id, "kind": args.kind})
     pol = client.request("GET", "/api/v1/policy")
-    verified = set((client.request("GET", "/verified-imports.json") or {}).keys())
+    verified = set(client.fetch_verified_imports().keys())
     files = collect_submission_files(Path(args.path), prep["target_file"])
     errs = local_preflight(
         files,
@@ -563,7 +676,7 @@ def cmd_submit(args: argparse.Namespace) -> None:
     client = build_client(args)
     prep = client.request("POST", "/api/v1/prepare", json_body={"task_id": args.task_id, "kind": args.kind})
     pol = client.request("GET", "/api/v1/policy")
-    verified = set((client.request("GET", "/verified-imports.json") or {}).keys())
+    verified = set(client.fetch_verified_imports().keys())
     files = collect_submission_files(Path(args.path), prep["target_file"])
 
     if not args.skip_preflight:
@@ -1079,6 +1192,7 @@ def build_parser(*, prog: str = "gb") -> argparse.ArgumentParser:
     p_tasks.add_argument("-q", "--query", default="")
     p_tasks.add_argument("--limit", type=int, default=30)
     p_tasks.add_argument("--offset", type=int, default=0)
+    p_tasks.add_argument("--summary", action="store_true", help="Fetch lightweight summary fields only (required when --limit > 50)")
     p_tasks.add_argument("--json", action="store_true")
     p_tasks.set_defaults(func=cmd_tasks)
 
