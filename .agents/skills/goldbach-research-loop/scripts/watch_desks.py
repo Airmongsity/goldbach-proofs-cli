@@ -656,6 +656,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    from desk_response import utf8_output
+
+    utf8_output()
     try:
         sys.exit(main())
     except Exception as exc:

@@ -1,5 +1,13 @@
 """Decode public list responses, including the API's compressed representation."""
 import gzip
+import sys
+
+
+def utf8_output():
+    """Keep redirected bilingual results and diagnostics readable on Windows."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
 
 
 def read_text(response):

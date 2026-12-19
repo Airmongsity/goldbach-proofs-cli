@@ -4,6 +4,7 @@ from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -26,6 +27,23 @@ class Response(io.BytesIO):
         super().__init__(json.dumps(value).encode())
         self.status = status
         self.headers = {}
+
+
+class RedirectedOutputTests(unittest.TestCase):
+    def test_bilingual_batch_does_not_depend_on_the_windows_code_page(self):
+        scripts = Path(__file__).resolve().parent
+        sample = scripts.parent / "examples" / "sample-batch.json"
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(
+                [sys.executable, "-B", str(scripts / "score_tasks.py"), "--tasks", str(sample), "--format", "batch"],
+                cwd=tmp, env={**os.environ, "PYTHONUTF8": "0", "PYTHONIOENCODING": "cp1252"},
+                capture_output=True, encoding="utf-8", timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            rows = json.loads(result.stdout)["tasks"]
+            self.assertIn("∀", rows[0]["statement"])
+            self.assertTrue(rows[0]["plain_statement"]["zh"])
+            self.assertEqual(list(Path(tmp).iterdir()), [])
 
 
 class SurveyTests(unittest.TestCase):

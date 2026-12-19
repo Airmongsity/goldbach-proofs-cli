@@ -436,6 +436,9 @@ def skeleton(body, base):
 
 
 if __name__ == "__main__":
+    from desk_response import utf8_output
+
+    utf8_output()
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("template", "preview", "commit"))
