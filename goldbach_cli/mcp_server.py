@@ -21,8 +21,8 @@ from typing import Any, TextIO
 from urllib.parse import quote, urlsplit
 
 from . import __version__
+from .config import utf8_stdio
 from .desks import launch_desk_bundle, validate_desk_spec_local, verify_desk_live
-from .http_auth import load_latest_cached_contributor_pass
 from .v3_control import ApiError, Client, DEFAULT_URL, build_client
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
@@ -130,12 +130,9 @@ def build_mcp_client(
     unix_socket: str | None = None,
     contributor_pass: str | None = None,
 ) -> Client:
-    client = build_client(argparse.Namespace(url=url, token=token, unix_socket=unix_socket))
-    if not client.token:
-        cpass = (contributor_pass or "").strip() or load_latest_cached_contributor_pass()
-        if cpass:
-            client.contributor_pass = cpass
-    return client
+    return build_client(argparse.Namespace(
+        url=url, token=token, unix_socket=unix_socket, contributor_pass=contributor_pass,
+    ))
 
 
 TOOLS: list[dict[str, Any]] = [
@@ -1250,6 +1247,7 @@ class GoldbachMcpServer:
 
 
 def main(argv: list[str] | None = None, *, prog: str = "goldbach-mcp") -> None:
+    utf8_stdio(read_stdin=True)
     parser = argparse.ArgumentParser(
         prog=prog,
         description="Local stdio MCP server for Goldbach research desk launching & task publishing",

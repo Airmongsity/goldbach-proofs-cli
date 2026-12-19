@@ -24,6 +24,7 @@ import zlib
 from pathlib import Path
 
 from .config import (
+    DEFAULT_SITE,
     LEASE_TOKEN,
     SITE,
     _RETRYABLE_STATUS,
@@ -306,59 +307,51 @@ def manifest_digest(manifest):
     return hashlib.sha256(json.dumps(manifest, separators=(",", ":")).encode()).hexdigest()
 
 
+LEGACY_SITES = frozenset({DEFAULT_SITE, "https://www.movan.tech/goldbach"})
+
+
+def _cache_key(handle, site):
+    # Retain the original key for the primary site for older CLI versions.
+    return handle.lower() if site == DEFAULT_SITE else f"{handle.lower()}@{site}"
+
+
+def _find_pass(*, handle="", site=None, min_lifetime=60):
+    site = (site or SITE).rstrip("/")
+    try:
+        entries = json.loads(user_auth_store_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(entries, dict):
+        return ""
+    cutoff = int(time.time()) + min_lifetime
+    best_updated, best_pass = -1, ""
+    for key, item in entries.items():
+        if not isinstance(item, dict):
+            continue
+        if "site" in item:
+            if item["site"] != site:
+                continue
+        elif site not in LEGACY_SITES:
+            continue
+        if handle and key not in (handle.lower(), _cache_key(handle, site)):
+            continue
+        token = item.get("contributor_pass")
+        updated = item.get("updated_at", 0)
+        if (isinstance(token, str) and token and type(item.get("expires_at")) is int
+                and item["expires_at"] > cutoff and type(updated) is int and updated >= best_updated):
+            best_updated, best_pass = updated, token
+    return best_pass
+
+
 def load_cached_contributor_pass(handle):
     if not handle:
         return None
-    try:
-        store = user_auth_store_path()
-        if not store.is_file():
-            return None
-        entries = json.loads(store.read_text(encoding="utf-8"))
-        if not isinstance(entries, dict):
-            return None
-        item = entries.get(handle.lower())
-        if (isinstance(item, dict)
-                and isinstance(item.get("contributor_pass"), str)
-                and isinstance(item.get("expires_at"), int)
-                and item["expires_at"] > int(time.time()) + 3600):
-            return item["contributor_pass"]
-    except (OSError, ValueError):
-        return None
-    return None
+    return _find_pass(handle=handle, min_lifetime=3600) or None
 
 
-def load_latest_cached_contributor_pass(handle=""):
-    env_pass = os.environ.get("GOLDBACH_AUTH_PASS", "").strip()
-    if env_pass:
-        return env_pass
-    if handle:
-        cached = load_cached_contributor_pass(handle)
-        if cached:
-            return cached
-    try:
-        store = user_auth_store_path()
-        if not store.is_file():
-            return ""
-        entries = json.loads(store.read_text(encoding="utf-8"))
-        if not isinstance(entries, dict):
-            return ""
-        now = int(time.time())
-        best_pass = ""
-        best_updated = -1
-        for item in entries.values():
-            if not isinstance(item, dict):
-                continue
-            token = item.get("contributor_pass")
-            expires_at = item.get("expires_at")
-            updated_at = item.get("updated_at", 0)
-            if (isinstance(token, str) and token
-                    and isinstance(expires_at, int) and expires_at > now + 60
-                    and isinstance(updated_at, int) and updated_at >= best_updated):
-                best_pass = token
-                best_updated = updated_at
-        return best_pass
-    except (OSError, ValueError):
-        return ""
+def load_latest_cached_contributor_pass(handle="", *, site=None):
+    # Never fall back from a named account to another user's most recent pass.
+    return _find_pass(handle=handle, site=site)
 
 
 def save_cached_contributor_pass(handle, contributor_pass, github_uid, expires_at):
@@ -370,7 +363,8 @@ def save_cached_contributor_pass(handle, contributor_pass, github_uid, expires_a
             entries = {}
     except (OSError, ValueError):
         entries = {}
-    entries[handle.lower()] = {
+    entries[_cache_key(handle, SITE)] = {
+        "site": SITE,
         "contributor_pass": contributor_pass,
         "github_uid": github_uid,
         "expires_at": expires_at,

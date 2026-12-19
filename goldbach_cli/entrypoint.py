@@ -32,6 +32,7 @@ from .config import (
     normalize_identifier,
     pending_claim_path,
     submission_telemetry,
+    utf8_stdio,
 )
 from .discovery import register_commands
 from .http_auth import desk, ensure_contributor_pass, post_control_plane_hard_flag, release_quietly
@@ -677,10 +678,7 @@ def main():
 
 
 def run() -> None:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    if hasattr(sys.stderr, "reconfigure"):
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    utf8_stdio()
     try:
         main()
     except FileNotFoundError as error:

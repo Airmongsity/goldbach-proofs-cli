@@ -18,6 +18,7 @@ import socket
 import struct
 import sys
 import time
+import zlib
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import Any
@@ -26,8 +27,10 @@ from urllib.parse import urlencode, urlparse
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 from ._version import __version__
-from .config import COMPILE_PROFILES, DEFAULT_SITE, SITE, add_telemetry_arguments, submission_telemetry
-from .http_auth import load_latest_cached_contributor_pass
+from .config import (
+    COMPILE_PROFILES, DEFAULT_SITE, SITE, add_telemetry_arguments, site_name, submission_telemetry, utf8_stdio,
+)
+from .http_auth import LEGACY_SITES, load_latest_cached_contributor_pass
 from .lean_guard import FORBIDDEN_DECIDE_RE, check_source_guards, space_modulo
 
 DEFAULT_URL = DEFAULT_SITE
@@ -101,6 +104,45 @@ class ApiError(RuntimeError):
         self.details = details
 
 
+def api_request(url, headers, *, method="GET", body=None):
+    # Authentication is for the original API endpoint only.
+    req = Request(url, data=body, method=method)
+    for name, value in headers.items():
+        if name.lower() in ("authorization", "x-goldbach-auth", "x-goldbach-staging-auth"):
+            req.add_unredirected_header(name, value)
+        else:
+            req.add_header(name, value)
+    return req
+
+
+def _json_object(raw: bytes, status: int, encoding: str) -> dict:
+    """Do not turn an HTML login page, truncated gzip or JSON error into a successful response."""
+    try:
+        if encoding.strip().lower() == "gzip":
+            raw = gzip.decompress(raw)
+        value = json.loads(raw.decode("utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError("Expected an object")
+    except (ValueError, OSError, EOFError, zlib.error) as exc:
+        kind = "HTML page" if raw.lstrip().startswith(b"<") else "invalid or incomplete JSON"
+        raise ApiError(status, "invalid_response", f"Received {kind}. Check the server URL and proxy.") from exc
+    if not 200 <= status < 300:
+        hint = str(value.get("hint") or "")
+        code = str(value.get("error") or "http_error")
+        message = str(value.get("message") or value.get("reason") or hint or code)
+        if hint and hint not in message:
+            message += f" ({hint})"
+        raise ApiError(status, code, message, value.get("details"))
+    return value
+
+
+def _valid_index(value):
+    return isinstance(value, dict) and all(
+        isinstance(name, str) and name and isinstance(digest, str) and re.fullmatch("[0-9a-fA-F]{64}", digest)
+        for name, digest in value.items()
+    )
+
+
 class Client:
     def __init__(self, base_url: str, token: str = "", unix_socket: str = "", contributor_pass: str = ""):
         self.base_url = base_url.rstrip("/")
@@ -154,13 +196,12 @@ class Client:
                     resp = conn.getresponse()
                     status = resp.status
                     raw = resp.read()
-                    ctype = resp.getheader("Content-Type") or ""
                     cenc = resp.getheader("Content-Encoding") or ""
                 finally:
                     conn.close()
             else:
                 url = self.base_url + path
-                req = Request(url, data=body, headers=headers, method=method)
+                req = api_request(url, headers, method=method, body=body)
                 host = urlparse(url).hostname or ""
                 opener = build_opener(ProxyHandler({})) if host in ("127.0.0.1", "localhost", "::1") else None
                 try:
@@ -168,16 +209,14 @@ class Client:
                     with ctx as resp:
                         status = resp.status
                         raw = resp.read()
-                        ctype = resp.headers.get("Content-Type") or ""
                         cenc = resp.headers.get("Content-Encoding") or ""
                 except HTTPError as err:
                     status = err.code
                     retry_after_hdr = err.headers.get("Retry-After") if err.headers else None
                     raw = err.read()
-                    ctype = err.headers.get("Content-Type") or ""
-                    cenc = err.headers.get("Content-Encoding") or ""
+                    cenc = (err.headers.get("Content-Encoding") or "") if err.headers else ""
                 except URLError as err:
-                    raise SystemExit(f"Connection failed ({url}): {err.reason}")
+                    raise ApiError(0, "connection_error", f"Cannot reach {site_name(url)}: {err.reason}") from None
             if attempt + 1 < retry_attempts and status in (429, 502, 503, 504):
                 delay = float(min(4, attempt + 1))
                 if status == 429 and retry_after_hdr:
@@ -191,36 +230,7 @@ class Client:
                 continue
             break
 
-        if raw and cenc.strip().lower() == "gzip":
-            try:
-                raw = gzip.decompress(raw)
-            except OSError:
-                pass
-
-        parsed: Any = None
-        if "json" in ctype or raw.startswith((b"{", b"[")):
-            try:
-                parsed = json.loads(raw.decode("utf-8"))
-            except Exception:
-                parsed = None
-        if status >= 400:
-            if isinstance(parsed, dict):
-                msg = str(
-                    parsed.get("message")
-                    or parsed.get("hint")
-                    or parsed.get("reason")
-                    or raw.decode("utf-8", "replace")
-                )
-                if parsed.get("hint") and parsed.get("message") and parsed["hint"] not in msg:
-                    msg = f"{msg} ({parsed['hint']})"
-                raise ApiError(
-                    status,
-                    str(parsed.get("error", "http_error")),
-                    msg,
-                    parsed.get("details"),
-                )
-            raise ApiError(status, "http_error", raw.decode("utf-8", "replace")[:400])
-        return parsed if parsed is not None else raw
+        return _json_object(raw, status, cenc)
 
     def fetch_verified_imports(self, *, cache_dir: Path | None = None, timeout: float = 60.0) -> dict[str, str]:
         """Fetch /verified-imports.json with gzip + ETag/If-None-Match disk cache (304 & 302 CDN aware)."""
@@ -238,7 +248,7 @@ class Client:
                 raw_etag = meta_file.read_text(encoding="utf-8").strip()
                 if raw_etag:
                     loaded = json.loads(data_file.read_text(encoding="utf-8"))
-                    if isinstance(loaded, dict):
+                    if _valid_index(loaded):
                         cached_data = loaded
                         cached_etag = raw_etag
         except (OSError, ValueError):
@@ -286,7 +296,7 @@ class Client:
                 cenc = (err.headers.get("Content-Encoding") or "") if err.headers else ""
                 resp_etag = (err.headers.get("ETag") or "").strip() if err.headers else ""
             except URLError as err:
-                raise SystemExit(f"Connection failed ({url}): {err.reason}")
+                raise ApiError(0, "connection_error", f"Cannot reach {site_name(url)}: {err.reason}") from None
 
         if status == 304 and cached_data is not None:
             if resp_etag and resp_etag != cached_etag:
@@ -297,18 +307,9 @@ class Client:
                     pass
             return cached_data
 
-        if raw and cenc.strip().lower() == "gzip":
-            try:
-                raw = gzip.decompress(raw)
-            except OSError:
-                pass
-
-        if status >= 400:
-            raise ApiError(status, "http_error", raw.decode("utf-8", "replace")[:400])
-
-        parsed = json.loads(raw.decode("utf-8")) if raw else {}
-        if not isinstance(parsed, dict):
-            return {}
+        parsed = _json_object(raw, status, cenc)
+        if not _valid_index(parsed):
+            raise ApiError(status, "invalid_index", "Expected a module-to-SHA256 map in verified-imports.json.")
         if resp_etag:
             try:
                 cdir.mkdir(parents=True, exist_ok=True)
@@ -319,30 +320,41 @@ class Client:
         return parsed
 
 
-def build_client(args: argparse.Namespace) -> Client:
+def _configured_url(cfg):
+    return (os.environ.get("GB_URL", "").strip() or cfg.get("url")
+            or os.environ.get("GOLDBACH_SITE", "").strip() or DEFAULT_URL).rstrip("/")
+
+
+def build_client(args: argparse.Namespace, *, warn: bool = True) -> Client:
+    """Resolve account and server once for CLI, Desk task reads and MCP."""
     cfg = load_config()
-    saved_url = cfg.get("url") or DEFAULT_URL
-    url = getattr(args, "url", None) or os.environ.get("GB_URL") or saved_url
-    token = getattr(args, "token", None) or os.environ.get("GB_TOKEN") or ""
-    if not token and cfg.get("token"):
-        if url.rstrip("/") == saved_url.rstrip("/"):
-            token = cfg["token"]
-        else:
-            print(f"Saved token is for {saved_url}; run login for {url} or pass --token.", file=sys.stderr)
-    contributor_pass = (getattr(args, "contributor_pass", None) or "").strip()
-    if not token and not contributor_pass:
-        official_urls = {
-            DEFAULT_URL.rstrip("/"),
-            saved_url.rstrip("/"),
-            SITE.rstrip("/"),
-            "https://www.movan.tech/goldbach",
-        }
-        if url.rstrip("/") in official_urls:
-            contributor_pass = load_latest_cached_contributor_pass()
-        else:
-            contributor_pass = os.environ.get("GOLDBACH_AUTH_PASS", "").strip()
-    sock = getattr(args, "unix_socket", None) or os.environ.get("GB_UNIX_SOCKET") or cfg.get("unix_socket") or ""
-    return Client(url, token=token, unix_socket=sock, contributor_pass=contributor_pass)
+    saved_url = (cfg.get("url") or DEFAULT_URL).rstrip("/")
+    configured = _configured_url(cfg)
+    url = (getattr(args, "url", None) or configured).strip().rstrip("/")
+    sock = getattr(args, "unix_socket", None) or ""
+    if not sock and url == configured:
+        sock = os.environ.get("GB_UNIX_SOCKET", "")
+    saved_sock = cfg.get("unix_socket") or ""
+    if not sock and saved_url == url and url == configured:
+        sock = saved_sock
+    token = (getattr(args, "token", None) or "").strip()
+    cpass = (getattr(args, "contributor_pass", None) or "").strip()
+    if token and cpass:
+        raise SystemExit("Choose --token or --contributor-pass for this command.")
+    if not token and not cpass:
+        if url == configured:
+            token = os.environ.get("GB_TOKEN", "").strip()
+        if not token and url == SITE:
+            cpass = os.environ.get("GOLDBACH_AUTH_PASS", "").strip()
+        if not token and not cpass and cfg.get("token"):
+            if url == saved_url and sock == saved_sock:
+                token = cfg["token"]
+            elif warn:
+                print(f"Saved token is for {site_name(saved_url)} and its configured transport. "
+                      f"Run login for {site_name(url)} or pass --token.", file=sys.stderr)
+    if not token and not cpass and not sock and (url in LEGACY_SITES or url in (SITE, saved_url)):
+        cpass = load_latest_cached_contributor_pass(site=url)
+    return Client(url, token=token, unix_socket=sock, contributor_pass=cpass)
 
 
 def collect_submission_files(source_path: Path, entry_file: str) -> dict[str, bytes]:
@@ -577,18 +589,33 @@ def record_local_submission(entry: dict[str, Any]) -> None:
 
 def cmd_login(args: argparse.Namespace) -> None:
     cfg = load_config()
-    url = args.url or cfg.get("url") or DEFAULT_URL
-    sock = args.unix_socket or ""
-    client = Client(url, token=args.token, unix_socket=sock)
+    url = (args.url or _configured_url(cfg)).strip().rstrip("/")
+    sock = args.unix_socket or os.environ.get("GB_UNIX_SOCKET") or ""
+    token = (args.token or os.environ.get("GB_TOKEN") or "").strip()
+    if not token or args.contributor_pass:
+        raise SystemExit("v3 login needs a bearer token. Set GB_TOKEN or supply --token. "
+                         "For contributor access use goldbach-cli auth.")
+    client = Client(url, token=token, unix_socket=sock)
     who = client.request("GET", "/api/v1/whoami")
-    cfg.update({"url": url.rstrip("/"), "token": args.token.strip(), "unix_socket": sock, "handle": who["handle"]})
+    if not isinstance(who.get("handle"), str) or not who["handle"] or not isinstance(who.get("scopes"), list):
+        raise SystemExit("Server returned no valid handle/scopes. Login was not saved.")
+    cfg.update({"url": url, "token": token, "unix_socket": sock, "handle": who["handle"]})
     path = save_config(cfg)
     print(f"Logged in as {who['handle']} (scopes={','.join(who['scopes'])}) -> saved to {path}")
 
 
 def cmd_whoami(args: argparse.Namespace) -> None:
     client = build_client(args)
-    print(json.dumps(client.request("GET", "/api/v1/whoami"), indent=2, ensure_ascii=False))
+    if not client.token and client.contributor_pass:
+        # /whoami itself requires a bearer. This read-only endpoint verifies
+        # the contributor pass and returns the authenticated GitHub handle.
+        result = client.request("GET", "/api/v1/hard-flags/my-permission")
+        if not result.get("authenticated") or not result.get("handle"):
+            raise SystemExit("Could not verify the contributor. Run goldbach-cli auth --refresh.")
+        who = {"handle": result["handle"], "auth_method": "contributor_pass", "scopes": []}
+    else:
+        who = client.request("GET", "/api/v1/whoami")
+    print(json.dumps(who, indent=2, ensure_ascii=False))
 
 
 def cmd_tasks(args: argparse.Namespace) -> None:
@@ -642,7 +669,11 @@ def cmd_prepare(args: argparse.Namespace) -> None:
         if out_path.is_dir():
             out_path = out_path / Path(res["target_file"]).name
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(res["template"], encoding="utf-8", newline="\n")
+        try:
+            with out_path.open("x", encoding="utf-8", newline="\n") as stream:
+                stream.write(res["template"])
+        except FileExistsError:
+            raise SystemExit(f"{out_path} already exists. Choose a new --out path to preserve your proof.") from None
         print(f"Wrote template to {out_path} (module={res['target_module']})")
     else:
         print(json.dumps(res, indent=2, ensure_ascii=False))
@@ -694,11 +725,11 @@ def _wait_submission(client: Client, sub_id: str, *, poll_interval: float = 2.0,
 def cmd_submit(args: argparse.Namespace) -> None:
     client = build_client(args)
     prep = client.request("POST", "/api/v1/prepare", json_body={"task_id": args.task_id, "kind": args.kind})
-    pol = client.request("GET", "/api/v1/policy")
-    verified = set(client.fetch_verified_imports().keys())
     files = collect_submission_files(Path(args.path), prep["target_file"])
 
     if not args.skip_preflight:
+        pol = client.request("GET", "/api/v1/policy")
+        verified = set(client.fetch_verified_imports())
         errs = local_preflight(
             files,
             entry_file=prep["target_file"],
@@ -1202,7 +1233,7 @@ def build_parser(*, prog: str = "gb") -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     p_login = sub.add_parser("login", help="Save server URL and bearer token locally")
-    p_login.add_argument("--token", required=True)
+    p_login.add_argument("--token", default=argparse.SUPPRESS, help="Bearer token (defaults to GB_TOKEN)")
     p_login.set_defaults(func=cmd_login)
 
     p_who = sub.add_parser("whoami", help="Verify current token & scopes")
@@ -1474,6 +1505,7 @@ def build_parser(*, prog: str = "gb") -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None, *, prog: str = "gb") -> None:
+    utf8_stdio()
     parser = build_parser(prog=prog)
     args = parser.parse_args(argv)
     try:
@@ -1483,6 +1515,8 @@ def main(argv: list[str] | None = None, *, prog: str = "gb") -> None:
         if exc.details:
             print(json.dumps(exc.details, indent=2, ensure_ascii=False), file=sys.stderr)
         raise SystemExit(1)
+    except (OSError, http.client.HTTPException) as exc:
+        raise SystemExit(f"Could not complete {args.cmd}: {exc}") from None
 
 
 if __name__ == "__main__":

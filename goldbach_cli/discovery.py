@@ -3,16 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import sys
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from . import __version__
-from .config import SITE, cli_command
-from .http_auth import load_latest_cached_contributor_pass
-from .v3_control import ApiError, Client, DEFAULT_URL, load_config
+from .config import SITE, cli_command, site_name
+from .v3_control import ApiError, Client, build_client
 
 
 SKILLS = {
@@ -86,26 +83,14 @@ def skills_command(args):
     print(f"Installed {destination / 'SKILL.md'}. Reload your agent's skills or start a new session.")
 
 
-def _site_name(value):
-    """Avoid printing user info, query strings or custom paths in diagnostics."""
-    try:
-        url = urlsplit(value)
-        if not url.hostname or url.scheme not in ("http", "https"):
-            return "invalid"
-        host = f"[{url.hostname}]" if ":" in url.hostname else url.hostname
-        return f"{url.scheme}://{host}" + (f":{url.port}" if url.port else "")
-    except (ValueError, TypeError):
-        return "invalid"
-
-
 def doctor(args):
     """Offer next actions without running gh, invoking a toolchain or calling a server."""
     root = Path.cwd()
-    cfg = load_config()
-    saved_url = cfg.get("url") or DEFAULT_URL
-    v3_url = (os.environ.get("GB_URL") or saved_url).rstrip("/")
-    has_bearer = bool(os.environ.get("GB_TOKEN") or (cfg.get("token") and SITE == saved_url.rstrip("/")))
-    has_pass = bool(load_latest_cached_contributor_pass())
+    from types import SimpleNamespace
+    v3_url = build_client(SimpleNamespace(), warn=False).base_url
+    reader = build_client(SimpleNamespace(url=SITE), warn=False)
+    has_bearer = bool(reader.token)
+    has_pass = bool(reader.contributor_pass)
     proof_root = (root / "research" / "gaps.json").is_file() or (root / "research" / "problems.json").is_file()
     tools = {tool: shutil.which(tool) is not None for tool in ("git", "gh", "lean", "lake")}
     skill_files = {name: (skills_root() / name / "SKILL.md").is_file() for name in SKILLS}
@@ -124,7 +109,7 @@ def doctor(args):
         hints.append("Bundled skills are missing. Update or reinstall goldbach-proofs-cli.")
     info = {
         "version": __version__, "python": sys.version.split()[0], "launcher": cli_command(),
-        "desk_site": _site_name(SITE), "v3_site": _site_name(v3_url),
+        "desk_site": site_name(SITE), "v3_site": site_name(v3_url),
         "tools_found": tools, "proof_checkout": proof_root,
         "local_credentials_unverified": {"contributor_pass": has_pass, "v3_token_for_desk": has_bearer},
         "bundled_skills": skill_files, "next_steps": hints,

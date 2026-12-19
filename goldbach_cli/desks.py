@@ -13,9 +13,9 @@ import time
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse, urlsplit
-from urllib.request import ProxyHandler, Request, build_opener, urlopen
+from urllib.request import ProxyHandler, build_opener, urlopen
 
-from .v3_control import CLI_USER_AGENT, ApiError, Client, INVISIBLE_CHAR_RE, UnixHTTPConnection
+from .v3_control import api_request, CLI_USER_AGENT, ApiError, Client, INVISIBLE_CHAR_RE, UnixHTTPConnection
 
 DESK_SLUG_RE = re.compile(r"^[a-z]+(?:-[a-z]+)*$")
 ROUTE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
@@ -304,7 +304,7 @@ def _http_probe(client: Client, path: str, *, timeout: float = 20.0) -> tuple[in
         finally:
             conn.close()
     url = client.base_url + path
-    req = Request(url, headers=headers, method="GET")
+    req = api_request(url, headers)
     host = urlparse(url).hostname or ""
     opener = build_opener(ProxyHandler({})) if host in ("127.0.0.1", "localhost", "::1") else None
     try:

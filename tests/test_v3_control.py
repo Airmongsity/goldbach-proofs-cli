@@ -125,10 +125,10 @@ class V3ControlTests(unittest.TestCase):
                 if content_type is None:
                     with self.assertRaisesRegex(SystemExit, "telemetry.*JSON"):
                         v3_control.main(argv)
-                    self.assertEqual(urlopen.call_count, 3)
+                    self.assertEqual(urlopen.call_count, 1)
                     continue
                 v3_control.main(argv)
-                self.assertEqual(urlopen.call_count, 4)
+                self.assertEqual(urlopen.call_count, 2)
                 request = urlopen.call_args.args[0]
                 self.assertIn("/api/v1/submissions", request.full_url)
                 self.assertEqual(request.get_header("Content-type"), content_type)

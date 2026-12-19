@@ -18,6 +18,15 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import urlsplit
+
+
+def utf8_stdio(*, read_stdin=False):
+    """Keep redirected CLI output and stdio JSON-RPC Unicode on Windows."""
+    streams = (sys.stdout, sys.stderr, sys.stdin) if read_stdin else (sys.stdout, sys.stderr)
+    for stream in streams:
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
 
 
 def cli_command(*arguments: str) -> str:
@@ -39,6 +48,18 @@ def cli_command(*arguments: str) -> str:
 
         return ("" if args[0] == "goldbach-cli" else "& ") + " ".join(map(quote, args))
     return shlex.join(args)
+
+
+def site_name(value):
+    """Avoid printing user info, query strings or custom paths in diagnostics."""
+    try:
+        url = urlsplit(value)
+        if not url.hostname or url.scheme not in ("http", "https"):
+            return "invalid"
+        host = f"[{url.hostname}]" if ":" in url.hostname else url.hostname
+        return f"{url.scheme}://{host}" + (f":{url.port}" if url.port else "")
+    except (ValueError, TypeError):
+        return "invalid"
 
 
 def cli_repo_root():
