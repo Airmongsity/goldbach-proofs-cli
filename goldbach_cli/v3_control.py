@@ -36,7 +36,7 @@ from .lean_guard import (
     BASE_IMPORTS, FORBIDDEN_DECIDE_RE, check_source_guards, import_allowed, parse_import_header, space_modulo,
     strip_lean_comments,
 )
-from .proof_files import policy_limit, read_proof_source
+from .proof_files import policy_limit, read_proof_source, write_prepared_template
 
 DEFAULT_URL = DEFAULT_SITE
 MAX_FULL_TASK_LIST_LIMIT = 50
@@ -645,15 +645,7 @@ def cmd_prepare(args: argparse.Namespace) -> None:
     validate_prepared_target(res, args.task_id, args.kind, require_template=True)
     res = {**res, "template": space_modulo(res["template"])}
     if args.out:
-        out_path = Path(args.out)
-        if out_path.is_dir():
-            out_path = out_path / Path(res["target_file"]).name
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            with out_path.open("x", encoding="utf-8", newline="\n") as stream:
-                stream.write(res["template"])
-        except FileExistsError:
-            raise SystemExit(f"{out_path} already exists. Choose a new --out path to preserve your proof.") from None
+        out_path = write_prepared_template(args.out, res["target_file"], res["template"])
         print(f"Wrote template to {out_path} (module={res['target_module']})")
     else:
         print(json.dumps(res, indent=2, ensure_ascii=False))

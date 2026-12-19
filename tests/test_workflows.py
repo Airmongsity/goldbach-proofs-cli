@@ -181,6 +181,23 @@ class PrepareCommands(unittest.TestCase):
             self.assertFalse(list(Path(tmp).iterdir()))
             desk.assert_called_once_with("prepare-task", {"gap": GAP["id"], "kind": "prove"}, problem="erdos")
 
+    def test_prepare_out_writes_only_the_lean_string_and_never_overwrites(self):
+        with tempfile.TemporaryDirectory() as tmp, working_directory(tmp), (
+            patch.object(catalogue, "desk", return_value={"gap": GAP, "kind": "prove"})
+        ):
+            dest = Path("新工作区") / "file.lean"
+            args = ["prepare", GAP["id"], "--problem", "erdos", "--out"]
+            output = json.loads(invoke(*args, str(dest)))
+            self.assertEqual(Path(output["written_to"]), dest)
+            self.assertEqual(dest.read_bytes(), output["template"].encode("utf-8"))
+            self.assertNotIn(b"\r", dest.read_bytes())
+            dest.write_bytes(b"my work")
+            with self.assertRaisesRegex(SystemExit, "already exists"):
+                invoke(*args, str(dest))
+            self.assertEqual(dest.read_bytes(), b"my work")
+            output = json.loads(invoke(*args, str(dest.parent)))
+            self.assertEqual(Path(output["written_to"]), dest.parent / "Demo.lean")
+
     def test_bad_or_mismatched_targets_are_rejected_without_a_checkout(self):
         with tempfile.TemporaryDirectory() as tmp, working_directory(tmp):
             for delta in ({"id": "L-other"}, {"module": None}, {"file": "../Wrong.lean"},

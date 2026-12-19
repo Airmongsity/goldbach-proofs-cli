@@ -17,6 +17,20 @@ MAX_BUNDLE_FILES = 128
 MAX_SUBDIR_DEPTH = 3
 
 
+def write_prepared_template(destination, entry_file, template):
+    """Write only the Lean text, without shell encoding or newline conversion."""
+    out = Path(destination)
+    if out.is_dir():
+        out = out / Path(entry_file).name
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with out.open("x", encoding="utf-8", newline="\n") as stream:
+            stream.write(template)
+    except FileExistsError:
+        raise SystemExit(f"{out} already exists. Choose a new --out path to preserve your proof.") from None
+    return out
+
+
 def policy_limit(policy, key, default, *, minimum=1):
     value = policy.get(key, default)
     if type(value) is not int or value < minimum:

@@ -56,6 +56,7 @@ from .submissions import (
 )
 from . import __version__
 from .archive_submit import submit_gap_archive
+from .proof_files import write_prepared_template
 from .leck_preflight import DEFAULT_LECK_VERSION, leck_command
 from .v3_control import main as v3_control_main
 from .mcp_server import main as mcp_server_main
@@ -144,6 +145,8 @@ def main():
     request.add_argument("--problem", help="problem slug, e.g. no-three-in-line")
     prepare = modes.add_parser("prepare", help="read a task's file, frozen target and Lean template")
     prepare.add_argument("gap")
+    prepare.add_argument("--out", type=Path, metavar="FILE_OR_DIR",
+                         help="also save the Lean template to a new file or existing directory, without overwriting")
     prepare.add_argument("--kind", choices=("prove", "cut", "refute"), default="prove")
     report = modes.add_parser("report", help="show that you are working on this task (auto-switches on 409 by default)")
     report.add_argument("gap")
@@ -399,7 +402,10 @@ def main():
             resolved_problem = args.problem
         if args.action == "prepare":
             gap = prepared_task(ident, args.kind, args.problem)
-            print(json.dumps({"gap": gap, "template": template_text(gap, args.kind)}, ensure_ascii=False, indent=2))
+            result = {"gap": gap, "template": template_text(gap, args.kind)}
+            if args.out:
+                result["written_to"] = str(write_prepared_template(args.out, gap["file"], result["template"]))
+            print(json.dumps(result, ensure_ascii=False, indent=2))
             return
         if args.action == "report":
             handle = authenticated_login()
