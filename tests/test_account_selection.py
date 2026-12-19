@@ -99,7 +99,8 @@ class AccountSelectionTests(unittest.TestCase):
         out = self.root / "MyProof.lean"
         out.write_bytes(b"do not replace")
         with patch.object(v3.Client, "request", return_value={
-            "template": "new", "target_module": "Demo", "target_file": "lean/MyProof.lean",
+            "task": {"id": "L-demo", "statement": "True"}, "template": "new",
+            "target_module": "Conjectures.Goldbach.MyProof", "target_file": "lean/Conjectures/Goldbach/MyProof.lean",
         }), self.assertRaisesRegex(SystemExit, "already exists"):
             v3.main(["prepare", "L-demo", "--out", str(self.root)])
         self.assertEqual(out.read_bytes(), b"do not replace")

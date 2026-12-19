@@ -18,8 +18,9 @@ class LeanTemplateTests(unittest.TestCase):
         template = "import Mathlib\n\ntheorem Demo : (0 : ℕ) = 0 := by\n  rfl\n"
         with tempfile.TemporaryDirectory() as tmp, patch.object(v3_control, "build_client") as build:
             build.return_value.request.return_value = {
-                "target_file": "lean/Demo.lean",
-                "target_module": "Demo",
+                "task": {"id": "L-demo", "statement": "(0 : ℕ) = 0"},
+                "target_file": "lean/Conjectures/Goldbach/Demo.lean",
+                "target_module": "Conjectures.Goldbach.Demo",
                 "template": template,
             }
             args = argparse.Namespace(task_id="L-demo", kind="prove", out=tmp)

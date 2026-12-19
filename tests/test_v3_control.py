@@ -120,7 +120,10 @@ class V3ControlTests(unittest.TestCase):
                 response = urlopen.return_value.__enter__.return_value
                 response.status = 200
                 response.headers = {"Content-Type": "application/json"}
-                response.read.return_value = json.dumps({"target_file": entry, "submission_id": "demo"}).encode()
+                response.read.return_value = json.dumps({
+                    "target_file": entry, "target_module": "Conjectures.Goldbach.Demo",
+                    "task": {"id": "L-goldbach-demo", "statement": "True"}, "submission_id": "demo",
+                }).encode()
                 argv = ["submit", "L-goldbach-demo", "unused", "--skip-preflight"] + extra
                 if content_type is None:
                     with self.assertRaisesRegex(SystemExit, "telemetry.*JSON"):

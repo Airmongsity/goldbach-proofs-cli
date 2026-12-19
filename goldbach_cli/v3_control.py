@@ -12,6 +12,7 @@ import gzip
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import socket
@@ -610,9 +611,38 @@ def cmd_show(args: argparse.Namespace) -> None:
     print(json.dumps(t, indent=2, ensure_ascii=False))
 
 
+def validate_prepared_target(prep, task_id, kind, *, require_template=False):
+    """Bind the proof to the task and kind that were requested before using any returned paths."""
+    task = prep.get("task")
+    module = prep.get("target_module")
+    if (not isinstance(task, dict) or task.get("id") != task_id or prep.get("kind", kind) != kind
+            or task.get("status", "open") != "open" or task.get("claims_closed")
+            or not isinstance(module, str) or not re.fullmatch(r"Conjectures(?:\.[A-Z][A-Za-z0-9_]*){2,6}", module)
+            or prep.get("target_file") != "lean/" + module.replace(".", "/") + ".lean"):
+        raise SystemExit("Invalid or mismatched v3 prepare target. Check the task ID, kind and selected site.")
+    statement = prep.get("statement", task.get("statement"))
+    if (not isinstance(statement, str) or not statement.strip() or task.get("statement", statement) != statement
+            or not isinstance(task.get("imports", []), list)
+            or not all(isinstance(name, str) and name for name in task.get("imports", []))):
+        raise SystemExit("Invalid v3 prepare response: check the frozen statement and task imports.")
+    if require_template and (not isinstance(prep.get("template"), str) or not prep["template"].strip()):
+        raise SystemExit("Invalid v3 prepare response: missing Lean template.")
+    return {**task, "module": module, "file": prep["target_file"], "statement": statement}
+
+
+def validate_submission_receipt(result):
+    sub_id = result.get("submission_id")
+    if (not isinstance(sub_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", sub_id)
+            or result.get("error") or result.get("submitted", True) is not True):
+        raise SystemExit("Invalid v3 receipt. The submission may have been received. "
+                         "Check its status before submitting again.")
+    return sub_id
+
+
 def cmd_prepare(args: argparse.Namespace) -> None:
     client = build_client(args)
     res = client.request("POST", "/api/v1/prepare", json_body={"task_id": args.task_id, "kind": args.kind})
+    validate_prepared_target(res, args.task_id, args.kind, require_template=True)
     res = {**res, "template": space_modulo(res["template"])}
     if args.out:
         out_path = Path(args.out)
@@ -632,6 +662,7 @@ def cmd_prepare(args: argparse.Namespace) -> None:
 def cmd_check(args: argparse.Namespace) -> None:
     client = build_client(args)
     prep = client.request("POST", "/api/v1/prepare", json_body={"task_id": args.task_id, "kind": args.kind})
+    validate_prepared_target(prep, args.task_id, args.kind)
     pol = client.request("GET", "/api/v1/policy")
     verified = VerifiedModules(client)
     files = collect_submission_files(Path(args.path), prep["target_file"], policy=pol)
@@ -651,11 +682,28 @@ def cmd_check(args: argparse.Namespace) -> None:
     print(f"PREFLIGHT OK ({len(files)} file(s), {sum(len(v) for v in files.values())} bytes, target={prep['target_module']})")
 
 
+def _submission_status(client, sub_id):
+    sub = client.request("GET", f"/api/v1/submissions/{sub_id}")
+    if (sub.get("id", sub_id) != sub_id or sub.get("submission_id", sub_id) != sub_id
+            or sub.get("state") not in ("queued", "running", "accepted", "rejected", "error", "cancelled", "superseded")
+            or (sub.get("job") is not None and not isinstance(sub["job"], dict))
+            or (sub.get("ci_log") is not None and not isinstance(sub["ci_log"], str))):
+        raise ApiError(200, "invalid_status", f"Incomplete or unrelated status. Resume with v3 status {sub_id}.")
+    return sub
+
+
+def _poll_interval(raw):
+    seconds = float(raw)
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("poll interval must be a finite positive number")
+    return seconds
+
+
 def _wait_submission(client: Client, sub_id: str, *, poll_interval: float = 2.0, as_json: bool = False) -> dict[str, Any]:
     last_state = None
     seen_log = ""
     while True:
-        sub = client.request("GET", f"/api/v1/submissions/{sub_id}")
+        sub = _submission_status(client, sub_id)
         stage = (sub.get("job") or {}).get("stage", sub["state"])
         if not as_json:
             if (sub["state"], stage) != last_state:
@@ -675,6 +723,7 @@ def _wait_submission(client: Client, sub_id: str, *, poll_interval: float = 2.0,
 def cmd_submit(args: argparse.Namespace) -> None:
     client = build_client(args)
     prep = client.request("POST", "/api/v1/prepare", json_body={"task_id": args.task_id, "kind": args.kind})
+    validate_prepared_target(prep, args.task_id, args.kind)
     pol = {} if args.skip_preflight else client.request("GET", "/api/v1/policy")
     files = collect_submission_files(Path(args.path), prep["target_file"], policy=pol)
 
@@ -737,18 +786,24 @@ def cmd_submit(args: argparse.Namespace) -> None:
             json_body=json_body,
         )
 
-    record_local_submission({"submitted_at": int(time.time()), **res})
+    sub_id = validate_submission_receipt(res)
+    try:
+        record_local_submission({"submitted_at": int(time.time()), **res})
+    except OSError:
+        print(f"Submission {sub_id} was received, but the local history could not be saved. "
+              f"Keep this ID for v3 status {sub_id}.", file=sys.stderr)
     if not args.wait:
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return
 
     if not args.json:
-        print(f"Submitted {res['submission_id']} ({res['file_count']} file(s), {res['total_bytes']} bytes) -> waiting...")
-    final = _wait_submission(client, res["submission_id"], poll_interval=args.poll_interval, as_json=args.json)
+        print(f"Submitted {sub_id} ({len(files)} file(s), {sum(map(len, files.values()))} bytes) -> waiting...")
+    final = _wait_submission(client, sub_id, poll_interval=args.poll_interval, as_json=args.json)
     if args.json:
         print(json.dumps(final, indent=2, ensure_ascii=False))
     else:
-        print(f"RESULT: {final['state'].upper()} (points={final['points_awarded']}, elapsed={final['elapsed_ms']}ms)")
+        print(f"RESULT: {final['state'].upper()} (points={final.get('points_awarded', 'unknown')}, "
+              f"elapsed_ms={final.get('elapsed_ms', 'unknown')})")
         if final.get("diagnostic"):
             print(f"DIAGNOSTIC:\n{final['diagnostic']}")
     if final["state"] != "accepted":
@@ -760,8 +815,10 @@ def cmd_status(args: argparse.Namespace) -> None:
     if args.wait:
         sub = _wait_submission(client, args.submission_id, poll_interval=args.poll_interval, as_json=args.json)
     else:
-        sub = client.request("GET", f"/api/v1/submissions/{args.submission_id}")
+        sub = _submission_status(client, args.submission_id)
     print(json.dumps(sub, indent=2, ensure_ascii=False))
+    if args.wait and sub["state"] != "accepted":
+        raise SystemExit(2)
 
 
 def cmd_cancel(args: argparse.Namespace) -> None:
@@ -1272,13 +1329,13 @@ def build_parser(*, prog: str = "gb") -> argparse.ArgumentParser:
 
     p_chk = sub.add_parser("check", help="Run local static preflight against server policy")
     p_chk.add_argument("task_id")
-    p_chk.add_argument("path", help="Single .lean file or proof directory")
+    p_chk.add_argument("path", help=".lean file, proof directory, .zip, .tgz or .tar.gz")
     p_chk.add_argument("--kind", default="prove", choices=["prove", "refute", "cut"])
     p_chk.set_defaults(func=cmd_check)
 
-    p_sub = sub.add_parser("submit", help="One-step submit a .lean file or proof directory")
+    p_sub = sub.add_parser("submit", help="Submit a .lean file, directory or archive")
     p_sub.add_argument("task_id")
-    p_sub.add_argument("path", help="Single .lean file or proof directory")
+    p_sub.add_argument("path", help=".lean file, proof directory, .zip, .tgz or .tar.gz")
     p_sub.add_argument("--kind", default="prove", choices=["prove", "refute", "cut"])
     p_sub.add_argument("--model", default="unknown")
     p_sub.add_argument("--harness", default="custom-agent")
@@ -1287,14 +1344,14 @@ def build_parser(*, prog: str = "gb") -> argparse.ArgumentParser:
     p_sub.add_argument("--compile-profile", default="auto", choices=COMPILE_PROFILES)
     p_sub.add_argument("--skip-preflight", action="store_true")
     p_sub.add_argument("--wait", action="store_true", help="Wait until verification finishes")
-    p_sub.add_argument("--poll-interval", type=float, default=2.0)
+    p_sub.add_argument("--poll-interval", type=_poll_interval, default=2.0)
     p_sub.add_argument("--json", action="store_true")
     p_sub.set_defaults(func=cmd_submit)
 
     p_st = sub.add_parser("status", help="Inspect submission status")
     p_st.add_argument("submission_id")
     p_st.add_argument("--wait", action="store_true")
-    p_st.add_argument("--poll-interval", type=float, default=2.0)
+    p_st.add_argument("--poll-interval", type=_poll_interval, default=2.0)
     p_st.add_argument("--json", action="store_true")
     p_st.set_defaults(func=cmd_status)
 

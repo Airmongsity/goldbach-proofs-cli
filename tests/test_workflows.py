@@ -295,7 +295,7 @@ class PathSubmissionCommands(unittest.TestCase):
         module = "Conjectures.Cuts.Refute" + "a" * 24
         entry = "lean/" + module.replace(".", "/") + ".lean"
         self.proof.write_bytes(f"theorem {module} : ¬ (False) := by simp\n".encode())
-        response = {"task": {**GAP, "desk": "erdos"}, "target_file": entry, "target_module": module,
+        response = {"task": {**GAP, "desk": "erdos", "statement": "False"}, "target_file": entry, "target_module": module,
                     "statement": "False", "kind": "refute"}
         with (
             patch.object(archive_submit, "_http_json", side_effect=[(200, response), (200, {})]) as http,

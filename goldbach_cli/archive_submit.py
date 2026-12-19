@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import gzip
 import hashlib
+import http.client
 import io
 import json
 import re
@@ -28,7 +29,7 @@ from typing import Any
 
 from .config import SITE, authenticated_login, cli_command, infer_problem_for_gap, save, submission_telemetry
 from .direct_submission import register_direct
-from .http_auth import NoRedirect, _desk_response, desk, ensure_contributor_pass
+from .http_auth import NoRedirect, desk, ensure_contributor_pass
 from .lean_guard import (
     BASE_IMPORTS, check_source_guards, import_allowed, parse_import_header, space_modulo, strip_lean_comments,
     upload_private_bytes,
@@ -42,6 +43,28 @@ BUNDLE_PATH_RE = re.compile(r"^lean/Conjectures/[A-Z][A-Za-z0-9_]*/[A-Z][A-Za-z0
 THM_DECL_RE = re.compile(r"^\s*(@\[(local )?simp\] )?((private|protected) )?theorem ")
 INVISIBLE_RE = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
 CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def _open_v3_json(req, timeout, *, submitting=False):
+    from .v3_control import ApiError, _json_object
+
+    try:
+        try:
+            response = urllib.request.build_opener(NoRedirect()).open(req, timeout=timeout)
+        except urllib.error.HTTPError as err:
+            response = err
+        with response:
+            status = getattr(response, "status", 200)
+            headers = getattr(response, "headers", {}) or {}
+            return status, _json_object(response.read(), status, headers.get("Content-Encoding", ""))
+    except (ApiError, OSError, http.client.HTTPException) as exc:
+        detail = str(exc) if isinstance(exc, ApiError) else f"Connection failed ({type(exc).__name__})"
+        token = (req.get_header("Authorization") or "").removeprefix("Bearer ")
+        if token:
+            detail = detail.replace(token, "[hidden]")
+        if submitting and (not isinstance(exc, ApiError) or exc.code == "invalid_response" or exc.status >= 500):
+            detail += " Check submission status before trying again."
+        raise SystemExit(f"v3 request failed: {detail}") from None
 
 
 def _http_json(
@@ -58,16 +81,7 @@ def _http_json(
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
         hdrs.setdefault("Content-Type", "application/json")
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
-    try:
-        with urllib.request.build_opener(NoRedirect()).open(req, timeout=timeout) as resp:
-            return resp.status, _desk_response(f"{method} {urllib.parse.urlsplit(url).path}", resp)
-    except urllib.error.HTTPError as err:
-        raw = err.read(8192).decode("utf-8", errors="replace")
-        try:
-            detail = json.loads(raw)
-        except ValueError:
-            detail = raw
-        raise SystemExit(f"HTTP {err.code} from {method} {url}: {detail}") from None
+    return _open_v3_json(req, timeout)
 
 
 def detect_entry(files: dict[str, bytes], explicit_entry: str | None = None) -> str:
@@ -259,19 +273,20 @@ def _archive_target(gap_id, kind, problem, v3_token):
         headers = {"Authorization": f"Bearer {v3_token.strip()}"}
         _, prep = _http_json("POST", f"{SITE}/api/v1/prepare", body={"task_id": gap_id, "kind": kind},
                              headers=headers)
-        task = prep.get("task")
-        if not isinstance(task, dict):
-            raise SystemExit("Invalid v3 prepare response: missing task.")
-        if task.get("desk", problem) != problem:
-            raise SystemExit(f"Task belongs to another desk. Pass --problem {task.get('desk')}.")
-        gap = {**task, "module": prep.get("target_module"), "file": prep.get("target_file"),
-               "statement": prep.get("statement", task.get("statement"))}
+        from .v3_control import validate_prepared_target
+
+        gap = validate_prepared_target(prep, gap_id, kind)
+        if gap.get("desk", problem) != problem:
+            raise SystemExit(f"Task belongs to another desk. Pass --problem {gap.get('desk')}.")
     else:
         prep = desk("prepare-task", {"gap": gap_id, "kind": kind}, problem=problem)
         gap = prep.get("gap")
     if (not isinstance(gap, dict) or gap.get("id") != gap_id or prep.get("kind", kind) != kind
             or not isinstance(gap.get("statement"), str) or not gap["statement"].strip()
-            or not isinstance(gap.get("file"), str) or not isinstance(gap.get("module"), str)):
+            or not isinstance(gap.get("file"), str) or not isinstance(gap.get("module"), str)
+            or not isinstance(gap.get("imports", []), list)
+            or not all(isinstance(name, str) and name for name in gap.get("imports", []))
+            or gap.get("desk", problem) != problem):
         raise SystemExit("Invalid or mismatched frozen task. Check --gap, --kind and --problem before retrying.")
     if gap.get("claims_closed") or gap.get("status", "open") != "open":
         raise SystemExit("task_closed: this task no longer accepts submissions. Refresh the task list.")
@@ -451,11 +466,14 @@ def submit_gap_archive(args: Any) -> int:
                 "Content-Length": str(len(payload)),
             },
         )
-        try:
-            with urllib.request.build_opener(NoRedirect()).open(req, timeout=180) as resp:
-                print(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as err:
-            raise SystemExit(f"v3 submit failed ({err.code}): {err.read(8192).decode('utf-8', 'replace')}") from None
+        from .v3_control import validate_submission_receipt
+
+        _, receipt = _open_v3_json(req, 180, submitting=True)
+        sub_id = validate_submission_receipt(receipt)
+        base = urllib.parse.urlsplit(SITE)
+        flags = () if (base.username or base.password or base.query or base.fragment) else ("--url", SITE)
+        status_cmd = cli_command("v3", *flags, "status", sub_id)
+        print(json.dumps({**receipt, "status_cmd": status_cmd}, ensure_ascii=False, indent=2))
         return 0
 
     handle = _resolve_handle(args.handle)
