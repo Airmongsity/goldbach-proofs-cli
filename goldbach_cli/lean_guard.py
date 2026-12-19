@@ -26,7 +26,7 @@ _GUARD_BOUND_R = r"(?![A-Za-z0-9_])"
 # so that identifiers such as Hpi18mEmptyAlternative remain usable.
 FORBIDDEN_DECIDE_RE = re.compile(r"\b(?:native_decide|native|bv_decide)\b")
 
-_GUARD_FORBIDDEN = re.compile("".join([
+DEFAULT_FORBIDDEN = re.compile("".join([
     r'"|[«»]|simproc|builtin_|ofReduce|reduceNat|reduceBool|', FORBIDDEN_DECIDE_RE.pattern,
     r"|" + _GUARD_BOUND_L + r"(?:Lean|System|IO|Elab|Meta|Lake|FS|Process|EIO)" + _GUARD_BOUND_R,
     r"|_root_" + _GUARD_BOUND_R + r"|RealWorld|BaseIO|include_str|notation|polyrith|initialize|run_cmd|run_tac|run_elab|run_meta|by_elab",
@@ -114,7 +114,7 @@ def check_source_guards(
     *,
     label: str = "",
     max_file_bytes: int = 128 * 1024,
-    forbidden_re: re.Pattern[str] | None = _GUARD_FORBIDDEN,
+    forbidden_re: re.Pattern[str] | None = DEFAULT_FORBIDDEN,
 ) -> list[str]:
     """Scan raw lines including comments. V3 supplies its own policy-driven token scan."""
     errors: list[str] = []
@@ -135,9 +135,10 @@ def check_source_guards(
             errors.append(f"{prefix}{line_no}: operator '%' must be surrounded by spaces (use x % y or Nat.mod x y)")
         for opt_m in _GUARD_LIMIT_OPTION.finditer(ln):
             opt_name = opt_m.group(1)
-            opt_val = int(opt_m.group(2))
+            digits = opt_m.group(2).lstrip("0") or "0"
             lo, hi = SET_OPTION_BOUNDS[opt_name]
-            if opt_val < lo or opt_val > hi:
+            opt_val = digits if len(digits) <= 20 else digits[:20] + "…"
+            if len(digits) > len(str(hi)) or not lo <= int(digits) <= hi:
                 errors.append(
                     f"{prefix}{line_no}: set_option {opt_name} {opt_val} in is out of allowed range [{lo}, {hi}]"
                 )
@@ -206,7 +207,60 @@ def import_allowed(mod, *, task_imports, bundle_modules, verified_modules=(), pr
     )
 
 
-_GUARD_THEOREM_LINE = re.compile(r"^\s*(?:@\[(?:local )?simp\] )?(?:(?:private|protected) )?theorem ")
+_THEOREM_DECL = re.compile(
+    r"(?m)^[ \t]*(?:@\[(?:local )?simp\]\s+)?(?:(?:private|protected)\s+)?theorem\s+([\w'.]+)"
+)
+
+
+def theorem_target_error(text, module, statement=None, kind="prove", *, strict=False):
+    """Check the frozen template text, leaving elaboration and equality to Lean.
+
+    Path uploads require the named template. Git and v3 also support custom
+    declarations, so compare only an identifiable template there. Cut targets
+    intentionally have extra hypotheses and a different declaration name.
+    """
+    source = strip_lean_comments(text)
+    declarations = list(_THEOREM_DECL.finditer(source))
+    if not declarations:
+        return "missing theorem declaration"
+    if not module or kind == "cut":
+        return None
+    target = next((decl for decl in declarations if module == decl[1]), None)
+    if target is None:
+        target = next((decl for decl in declarations if module.endswith("." + decl[1])), None)
+    if target is None:
+        return f"missing theorem {module}" if strict else None
+    if not statement:
+        return None
+
+    rest = source[target.end():].lstrip()
+    if not strict and not rest.startswith(":"):
+        return None
+    mismatch = (f"theorem {module} does not match the frozen statement for {kind}. "
+                f"Keep the declaration from prepare --kind {kind} and edit its proof.")
+    if not rest.startswith(":"):
+        return mismatch
+    rest = space_modulo(rest[1:]).lstrip()
+    expected = space_modulo(strip_lean_comments(statement)).strip()
+    if not strict:
+        # Git and v3 accept reindented declarations.
+        expected, rest = " ".join(expected.split()), " ".join(rest.split())
+    wrappers = 0
+    if kind == "refute":
+        negation = re.match(r"(?:\(\s*)*(?:¬|Not\b)\s*", rest)
+        if not negation:
+            return mismatch
+        wrappers = negation[0].count("(")
+        rest = rest[negation.end():]
+    # Match the entire annotation up to the proof delimiter. Searching for the
+    # first ':=' alone breaks frozen statements containing a let binding.
+    before, found, after = rest.partition(expected) if expected else ("", "", "")
+    if not found or before.replace("(", "").strip():
+        return mismatch
+    ending = re.match(r"(?:\s*\))*\s*:=", after)
+    if not ending or ending[0].count(")") != wrappers + before.count("("):
+        return mismatch
+    return None
 
 
 _COMMUNITY_MODULE = re.compile(r"Conjectures(?:\.[A-Z][A-Za-z0-9_]*){2,}")
@@ -229,7 +283,7 @@ def _check_proof_size(size):
         )
 
 
-def local_check_proof(lean_bytes, gap, repo_root, *, bundle_modules=(), require_theorem=True):
+def local_check_proof(lean_bytes, gap, repo_root, *, bundle_modules=(), require_theorem=True, kind=None):
     _check_proof_size(len(lean_bytes))
     try:
         text = lean_bytes.decode("utf-8")
@@ -270,8 +324,10 @@ def local_check_proof(lean_bytes, gap, repo_root, *, bundle_modules=(), require_
     )
     if guard_errors:
         raise SystemExit("REFUSED: " + guard_errors[0])
-    if require_theorem and not any(_GUARD_THEOREM_LINE.match(line) for line in strip_lean_comments(text).splitlines()):
-        raise SystemExit("REFUSED: the file holds no theorem declaration.")
+    if require_theorem:
+        message = theorem_target_error(text, gap.get("module"), gap.get("statement") if kind else None, kind)
+        if message:
+            raise SystemExit("REFUSED: " + message)
     return [mod for _, mod in imports]
 
 
@@ -313,7 +369,7 @@ def read_submission_sources(repo_root, base, head, gap, kind):
             raise SystemExit(f"Unexpected file mode for proof: {entry!r}")
         _check_proof_size(int(subprocess.check_output(["git", "cat-file", "-s", blob], cwd=repo_root)))
         source = subprocess.check_output(["git", "cat-file", "blob", blob], cwd=repo_root)
-        local_check_proof(source, gap, repo_root)
+        local_check_proof(source, gap, repo_root, kind=kind)
         return {entry: source}
     if kind not in ("prove", "refute") or entry not in changes or not 2 <= len(changes) <= 128:
         raise SystemExit("The task branch must add the assigned Lean file and up to 127 helper files.")
@@ -338,7 +394,9 @@ def read_submission_sources(repo_root, base, head, gap, kind):
                 f"Proof folder exceeds source size limits (128 KiB/file, 16 MiB total) or contains an empty file: {path}"
             )
         source = subprocess.check_output(["git", "cat-file", "blob", blob], cwd=repo_root)
-        imports = local_check_proof(source, gap, repo_root, bundle_modules=modules, require_theorem=path == entry)
+        imports = local_check_proof(
+            source, gap, repo_root, bundle_modules=modules, require_theorem=path == entry, kind=kind,
+        )
         mod = path.removeprefix("lean/").removesuffix(".lean").replace("/", ".")
         imports_map[mod] = [other for other in imports if other in modules]
         sources[path] = source

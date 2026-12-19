@@ -34,7 +34,7 @@ from .config import (
 from .http_auth import LEGACY_SITES, load_latest_cached_contributor_pass
 from .lean_guard import (
     BASE_IMPORTS, FORBIDDEN_DECIDE_RE, check_source_guards, import_allowed, parse_import_header, space_modulo,
-    strip_lean_comments,
+    DEFAULT_FORBIDDEN, theorem_target_error,
 )
 from .proof_files import policy_limit, read_proof_source, write_prepared_template
 
@@ -42,7 +42,6 @@ DEFAULT_URL = DEFAULT_SITE
 MAX_FULL_TASK_LIST_LIMIT = 50
 CLI_USER_AGENT = f"goldbach-proofs-cli-v3/{__version__}"
 
-THEOREM_DECL_RE = re.compile(r"(?m)^\s*(?:private\s+|protected\s+)?theorem\s+[A-Za-z0-9_'.]+")
 ALLOWED_ATTR_RE = re.compile(r"@\[(?:local\s+)?simp\]")
 ALLOWED_SET_OPTION_RE = re.compile(
     r"set_option\s+(?:maxRecDepth|maxHeartbeats|synthInstance\.maxSize|synthInstance\.maxHeartbeats)\s+\d+\s+in\b"
@@ -411,6 +410,7 @@ def local_preflight(
     task_imports: list[str],
     policy_doc: dict[str, Any],
     verified_modules: set[str] | VerifiedModules,
+    expected_statement: str | None = None,
 ) -> list[str]:
     """Client-side preflight driven dynamically by GET /api/v1/policy."""
     errors: list[str] = []
@@ -422,7 +422,10 @@ def local_preflight(
     prefixes = policy_doc.get("always_allowed_import_prefixes") or BASE_IMPORTS
     # The server policy may only name native_decide. Include its Lean synonym.
     forbidden = policy_doc.get("forbidden_patterns") or []
-    forb_re = re.compile("|".join([*forbidden, FORBIDDEN_DECIDE_RE.pattern]))
+    if not isinstance(forbidden, list) or not all(isinstance(p, str) and p for p in forbidden):
+        raise SystemExit("Invalid forbidden_patterns in server policy. Check the selected site.")
+    forb_re = (re.compile("|".join([*forbidden, FORBIDDEN_DECIDE_RE.pattern]), re.MULTILINE)
+               if forbidden else DEFAULT_FORBIDDEN)
     attr_re = re.compile(policy_doc["allowed_attr_pattern"]) if policy_doc.get("allowed_attr_pattern") else ALLOWED_ATTR_RE
     opt_re = re.compile(policy_doc["allowed_set_option_pattern"]) if policy_doc.get("allowed_set_option_pattern") else ALLOWED_SET_OPTION_RE
     invis_re = re.compile(policy_doc["invisible_char_pattern"]) if policy_doc.get("invisible_char_pattern") else INVISIBLE_CHAR_RE
@@ -505,8 +508,10 @@ def local_preflight(
                 forbidden_re=None,
             )
         )
-        if relpath == entry_file and not THEOREM_DECL_RE.search(strip_lean_comments(text)):
-            errors.append(f"{relpath}: missing theorem declaration")
+        if relpath == entry_file:
+            message = theorem_target_error(text, cur_mod, expected_statement, kind)
+            if message:
+                errors.append(f"{relpath}: {message}")
 
     if bundle_mods and entry_file in files and Path(entry_file).parts[:1] == ("lean",):
         entry_mod = ".".join(Path(entry_file).with_suffix("").parts[1:])
@@ -667,7 +672,7 @@ def cmd_prepare(args: argparse.Namespace) -> None:
 def cmd_check(args: argparse.Namespace) -> None:
     client = build_client(args)
     prep = client.request("POST", "/api/v1/prepare", json_body={"task_id": args.task_id, "kind": args.kind})
-    validate_prepared_target(prep, args.task_id, args.kind)
+    target = validate_prepared_target(prep, args.task_id, args.kind)
     pol = client.request("GET", "/api/v1/policy")
     verified = VerifiedModules(client)
     files = collect_submission_files(Path(args.path), prep["target_file"], policy=pol)
@@ -675,7 +680,8 @@ def cmd_check(args: argparse.Namespace) -> None:
         files,
         entry_file=prep["target_file"],
         kind=args.kind,
-        task_imports=prep["task"].get("imports") or [],
+        task_imports=target.get("imports") or [],
+        expected_statement=target["statement"],
         policy_doc=pol,
         verified_modules=verified,
     )
@@ -728,7 +734,7 @@ def _wait_submission(client: Client, sub_id: str, *, poll_interval: float = 2.0,
 def cmd_submit(args: argparse.Namespace) -> None:
     client = build_client(args)
     prep = client.request("POST", "/api/v1/prepare", json_body={"task_id": args.task_id, "kind": args.kind})
-    validate_prepared_target(prep, args.task_id, args.kind)
+    target = validate_prepared_target(prep, args.task_id, args.kind)
     pol = {} if args.skip_preflight else client.request("GET", "/api/v1/policy")
     files = collect_submission_files(Path(args.path), prep["target_file"], policy=pol)
 
@@ -738,7 +744,8 @@ def cmd_submit(args: argparse.Namespace) -> None:
             files,
             entry_file=prep["target_file"],
             kind=args.kind,
-            task_imports=prep["task"].get("imports") or [],
+            task_imports=target.get("imports") or [],
+            expected_statement=target["statement"],
             policy_doc=pol,
             verified_modules=verified,
         )

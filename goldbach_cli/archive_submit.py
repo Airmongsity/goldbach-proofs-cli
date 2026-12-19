@@ -31,16 +31,15 @@ from .config import SITE, authenticated_login, cli_command, infer_problem_for_ga
 from .direct_submission import register_direct
 from .http_auth import NoRedirect, desk, ensure_contributor_pass
 from .lean_guard import (
-    BASE_IMPORTS, check_source_guards, import_allowed, parse_import_header, space_modulo, strip_lean_comments,
+    BASE_IMPORTS, check_source_guards, import_allowed, parse_import_header, theorem_target_error,
     upload_private_bytes,
 )
 from .proof_files import (
     MAX_BUNDLE_BYTES, MAX_BUNDLE_FILES, MAX_FILE_BYTES, MAX_SUBDIR_DEPTH, policy_limit, read_proof_source,
 )
 
-ENTRY_PATH_RE = re.compile(r"^lean/Conjectures/[A-Z][A-Za-z0-9_]*/[A-Z][A-Za-z0-9_]*\.lean$")
+ENTRY_PATH_RE = re.compile(r"^lean/Conjectures(?:/[A-Z][A-Za-z0-9_]*){2,6}\.lean$")
 BUNDLE_PATH_RE = re.compile(r"^lean/Conjectures/[A-Z][A-Za-z0-9_]*/[A-Z][A-Za-z0-9_]*(?:/[A-Z][A-Za-z0-9_]*)*\.lean$")
-THM_DECL_RE = re.compile(r"^\s*(@\[(local )?simp\] )?((private|protected) )?theorem ")
 INVISIBLE_RE = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
 CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
@@ -91,9 +90,13 @@ def detect_entry(files: dict[str, bytes], explicit_entry: str | None = None) -> 
             raise SystemExit(f"Explicit entry file not found in archive: {explicit_entry}")
         return explicit_entry
     candidates = [p for p in files if ENTRY_PATH_RE.fullmatch(p)]
-    if len(candidates) != 1:
-        raise SystemExit(f"Could not uniquely infer entry file (candidates={candidates}); pass --entry-file")
-    return candidates[0]
+    # Every helper must be under the entry stem. A nested helper may itself
+    # match the server's two-to-six-component proof module pattern.
+    if candidates:
+        entry = min(candidates, key=lambda p: p.count("/"))
+        if all(p == entry or p.startswith(entry[:-5] + "/") for p in candidates):
+            return entry
+    raise SystemExit(f"Could not uniquely infer entry file (candidates={candidates[:5]}); pass --entry-file")
 
 
 def infer_gap_id(module: str, problem: str) -> str | None:
@@ -109,6 +112,7 @@ def validate_bundle(
     entry: str,
     expected_statement: str | None = None,
     *,
+    kind: str = "prove",
     max_file_bytes: int = MAX_FILE_BYTES,
     max_bundle_files: int = MAX_BUNDLE_FILES,
     max_bundle_bytes: int = MAX_BUNDLE_BYTES,
@@ -172,21 +176,9 @@ def validate_bundle(
 
         errors.extend(check_source_guards(text, len(raw), label=rel, max_file_bytes=max_file_bytes))
         if rel == entry:
-            text = strip_lean_comments(text)
-            theorems = 0
-            for ln in text.splitlines():
-                dm = THM_DECL_RE.match(ln)
-                if dm:
-                    nm = re.match(r"^[A-Za-z][A-Za-z0-9_.]*", ln[dm.end():])
-                    if nm and (nm.group(0) == entry_mod or entry_mod.endswith("." + nm.group(0))):
-                        theorems += 1
-            if theorems == 0:
-                errors.append(f"{rel}: missing theorem {entry_mod}")
-            if expected_statement and expected_statement not in text:
-                # Only tolerate the spacing inserted by prepare. The frozen
-                # statement used for hashing and Leck remains byte-for-byte intact.
-                if "%" not in expected_statement or space_modulo(expected_statement) not in space_modulo(text):
-                    errors.append(f"{rel}: frozen statement text not found in entry file")
+            message = theorem_target_error(text, entry_mod, expected_statement, kind, strict=True)
+            if message:
+                errors.append(f"{rel}: {message}")
 
     if len(manifest) > 1 and manifest[0]["path"] != entry:
         errors.append(f"entry file {entry} must sort first (got {manifest[0]['path']})")
@@ -382,12 +374,13 @@ def submit_gap_archive(args: Any) -> int:
         files,
         entry,
         expected_statement=live_gap["statement"],
+        kind=kind,
         task_imports=live_gap.get("imports") or [],
         verified_modules=VerifiedModules(Client(SITE)),
         import_prefixes=policy.get("always_allowed_import_prefixes") or BASE_IMPORTS,
-        max_file_bytes=int(policy.get("max_file_bytes", MAX_FILE_BYTES)),
-        max_bundle_files=int(policy.get("max_bundle_files", MAX_BUNDLE_FILES)),
-        max_bundle_bytes=int(policy.get("max_bundle_bytes", MAX_BUNDLE_BYTES)),
+        max_file_bytes=policy_limit(policy, "max_file_bytes", MAX_FILE_BYTES),
+        max_bundle_files=policy_limit(policy, "max_bundle_files", MAX_BUNDLE_FILES),
+        max_bundle_bytes=policy_limit(policy, "max_bundle_bytes", MAX_BUNDLE_BYTES),
         max_subdir_depth=policy_limit(policy, "max_subdir_depth", MAX_SUBDIR_DEPTH, minimum=0),
     )
     gbdl_bytes = pack_gbdl_v2(manifest, files)
@@ -404,6 +397,7 @@ def submit_gap_archive(args: Any) -> int:
         "problem": problem,
         "live_claims_closed": live_gap.get("claims_closed", False),
         "statement_matched": True,
+        "statement_check": "template_text",
     }
 
     if getattr(args, "leck", False):

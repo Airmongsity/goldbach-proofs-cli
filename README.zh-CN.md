@@ -62,7 +62,7 @@ goldbach-cli models --offline
 goldbach-cli submit proof.lean --gap L-erdos-example --problem erdos --dry-run
 ```
 
-`--dry-run` 联网核对当前目标，在本地检查源文件及依赖，**不会上传证明**。需要核对已验证社区依赖时会读取模块索引。`PASS` 只表示本次检查通过。可在证明仓库内追加 `--leck --project ./lean` 做内核重放，首次可能下载工具并运行构建。项目内的源文件必须和提交内容一致。
+`--dry-run` 联网核对当前目标，在本地检查源文件及依赖，**不会上传证明**。需要核对已验证社区依赖时会读取模块索引。`statement_matched` 只表示入口定理的声明文本与模板及证明方向相符。`PASS` 只表示本次静态检查通过，仍需 Lean 编译和服务端核验。可在证明仓库内追加 `--leck --project ./lean` 做内核重放，首次可能下载工具并运行构建。项目内的源文件必须和提交内容一致。
 
 ### 确定要提交时
 

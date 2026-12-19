@@ -28,6 +28,71 @@ def v3_errors(raw: bytes, **policy) -> list[str]:
 
 
 class ProofGuardTests(unittest.TestCase):
+    def test_nested_module_entry_is_resolved_alongside_its_helpers(self):
+        module = "Conjectures.Erdos.Examples.Demo"
+        entry = "lean/Conjectures/Erdos/Examples/Demo.lean"
+        helper = entry[:-5] + "/Part.lean"
+        files = {helper: b"def part := 1\n",
+                 entry: f"import {module}.Part\ntheorem {module} : True := trivial\n".encode()}
+        self.assertEqual(archive_submit.detect_entry(files), entry)
+        archive_submit.validate_bundle(files, entry, "True")
+        with self.assertRaisesRegex(SystemExit, "uniquely infer"):
+            archive_submit.detect_entry({**files, ENTRY: b"other\n"})
+
+    def test_frozen_goal_cannot_be_hidden_in_the_proof_or_a_different_theorem(self):
+        for declaration in (
+            "False := by exact exampleProof\n\ntheorem other : True := trivial",
+            "(True ∧ False) := exampleProof",
+            "¬ (True) := exampleProof",
+            "(False) := by have h : True := trivial; exact exampleProof",
+            "True → False := exampleProof",
+            "MyTrue := exampleProof",
+            "True",
+        ):
+            raw = f"theorem {MODULE} : {declaration}\n".encode()
+            with self.subTest(declaration=declaration):
+                with self.assertRaisesRegex(SystemExit, "frozen statement"):
+                    archive_submit.validate_bundle({ENTRY: raw}, ENTRY, "True")
+                with self.assertRaisesRegex(SystemExit, "frozen statement"):
+                    lean_guard.local_check_proof(raw, {**GAP, "statement": "True"}, Path("."), kind="prove")
+                errors = v3_control.local_preflight(
+                    {ENTRY: raw}, entry_file=ENTRY, kind="prove", task_imports=[],
+                    policy_doc={}, verified_modules=set(), expected_statement="True",
+                )
+                self.assertTrue(any("frozen statement" in e for e in errors), errors)
+
+    def test_full_template_match_handles_negation_parentheses_comments_and_let(self):
+        stmt = "let n := 1; n = 1"
+        for kind, expected, annotation in (
+            ("prove", stmt, f"(({stmt}))"),
+            ("prove", "(True)", "((True))"),
+            ("prove", "True", "(\n  True /- nested /- note -/ -/\n)"),
+            ("refute", "False", "(¬ (False))"),
+            ("refute", "False", "Not False"),
+            ("refute", "¬ True", "¬ (¬ True)"),
+        ):
+            raw = f"theorem {MODULE} : {annotation} := proof\n".encode()
+            with self.subTest(annotation=annotation):
+                archive_submit.validate_bundle({ENTRY: raw}, ENTRY, expected, kind=kind)
+        raw = f"theorem {MODULE} : False := proof\n".encode()
+        with self.assertRaisesRegex(SystemExit, "prepare --kind refute"):
+            archive_submit.validate_bundle({ENTRY: raw}, ENTRY, "False", kind="refute")
+
+    def test_cut_and_custom_binders_are_left_to_elaboration(self):
+        source = f"theorem {MODULE} (n : Nat) : n = n := rfl"
+        self.assertIsNone(lean_guard.theorem_target_error(source, MODULE, "∀ n : Nat, n = n"))
+        self.assertIsNone(lean_guard.theorem_target_error(source, MODULE, "n = n", "cut"))
+
+    def test_missing_v3_token_policy_still_catches_unfinished_templates(self):
+        raw = f"theorem {MODULE} : True := by sorry\n".encode()
+        self.assertTrue(any("sorry" in e for e in v3_errors(raw)))
+
+    def test_excessive_decimal_option_is_reported_without_converting_a_huge_integer(self):
+        source = "set_option maxHeartbeats " + "9" * 5000 + " in"
+        errors = lean_guard.check_source_guards(source, len(source))
+        self.assertIn("out of allowed range", errors[0])
+        self.assertLess(len(errors[0]), 160)
+
     def test_prepared_proof_keeps_the_frozen_target_and_source_hash(self) -> None:
         gap = GAP.copy()
         template = catalogue.template_text(gap, "prove")

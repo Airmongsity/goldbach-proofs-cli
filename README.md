@@ -37,7 +37,7 @@ goldbach-cli prepare L-erdos-example --problem erdos --out proof.lean
 ```
 
 3. Edit the new UTF-8 file. Keep the theorem name and frozen type, replace `sorry`, and compile in a matching Lean project. `prepare` also prints JSON with the target and template. It never replaces an existing file. For a counterexample start with `--kind refute` and keep that flag on submission and receipt commands.
-4. Check the file without uploading it. This contacts the server for the current target and, when needed, the verified imports index. A static pass does not establish Lean acceptance.
+4. Check the file without uploading it. This contacts the server for the current target and, when needed, the verified imports index. `statement_matched` checks the named theorem’s template text and proof direction. Lean elaboration and server acceptance are separate checks.
 
 ```shell
 goldbach-cli submit proof.lean --gap L-erdos-example --problem erdos --dry-run
