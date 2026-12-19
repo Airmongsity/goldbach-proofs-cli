@@ -25,13 +25,14 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
-from .config import COMPILE_PROFILES, SITE, add_telemetry_arguments, submission_telemetry
+from ._version import __version__
+from .config import COMPILE_PROFILES, DEFAULT_SITE, SITE, add_telemetry_arguments, submission_telemetry
 from .http_auth import load_latest_cached_contributor_pass
 from .lean_guard import FORBIDDEN_DECIDE_RE, check_source_guards, space_modulo
 
-DEFAULT_URL = "https://www.goldbach.tech"
+DEFAULT_URL = DEFAULT_SITE
 MAX_FULL_TASK_LIST_LIMIT = 50
-CLI_USER_AGENT = "goldbach-proofs-cli-v3/2.11.1"
+CLI_USER_AGENT = f"goldbach-proofs-cli-v3/{__version__}"
 
 IMPORT_LINE_RE = re.compile(r"^\s*import\s+([A-Za-z0-9_.]+)\s*$")
 THEOREM_DECL_RE = re.compile(r"(?m)^\s*(?:private\s+|protected\s+)?theorem\s+[A-Za-z0-9_'.]+")
@@ -44,9 +45,7 @@ INVISIBLE_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u2
 
 def config_dir() -> Path:
     base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
-    d = base / "goldbach-v3"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    return base / "goldbach-v3"
 
 
 def state_dir() -> Path:
@@ -61,14 +60,19 @@ def load_config() -> dict[str, Any]:
     if not p.is_file():
         return {}
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        obj = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(obj, dict) or any(not isinstance(obj.get(k, ""), str) for k in ("url", "token", "unix_socket")):
+            return {}
+        return obj
+    except (OSError, ValueError):
         return {}
 
 
 def save_config(cfg: dict[str, Any]) -> Path:
     p = config_dir() / "config.json"
-    p.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    p.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    from .config import save
+    save(p, cfg)
     try:
         os.chmod(p, 0o600)
     except OSError:

@@ -5,10 +5,13 @@
 
 【核心实现】
 - `lint_model_id()` 与 `_clean_model_suggestion()`：检测非法前缀/后缀并自动给出规范模型名建议。
-- `local_model_catalog()`、`fetch_models()`、`print_models()`：优先拉取线上研究台模型目录，离线时自动回退到本地 `deploy/desk.py` 目录。
+- `local_model_catalog()`、`fetch_models()`、`print_models()`：优先拉取线上研究台模型目录，离线时自动回退到本包自带的模型目录快照。
 """
 
 import gzip
+import http.client
+import zlib
+from importlib.resources import files
 import json
 import sys
 import urllib.error
@@ -23,7 +26,6 @@ from .config import (
     SITE,
     UUID_PREFIX,
     cli_command,
-    cli_repo_root,
 )
 from .http_auth import NoRedirect, staging_auth_header
 
@@ -129,18 +131,15 @@ def _filter_embedded_catalog(catalog, query="", provider="", offset=0, limit=30)
 
 
 def local_model_catalog(query="", provider="", offset=0, limit=30):
-    """Load the bundled canonical model catalog when offline (repo deploy.desk or standalone embedded snapshot)."""
-    try:
-        root = cli_repo_root()
-        if str(root) not in sys.path:
-            sys.path.insert(0, str(root))
-        from deploy.desk import model_catalog_payload
-        return model_catalog_payload((), query=query, provider=provider, offset=offset, limit=limit)
-    except ImportError:
-        embedded = globals().get("_EMBEDDED_MODEL_CATALOG")
-        if embedded is not None:
-            return _filter_embedded_catalog(embedded, query=query, provider=provider, offset=offset, limit=limit)
-        raise
+    """Ship the same offline snapshot with source, sdist and wheel installations."""
+    snapshot = json.loads(files(__package__).joinpath("model_catalog.json").read_text(encoding="utf-8"))
+    catalog = {
+        "source": snapshot["source"],
+        "models": [{"id": mid, "provider": name} for mid, name in snapshot["models"].items()],
+        "providers": [{"name": name, "orgs": orgs} for name, orgs in snapshot["providers"].items()],
+        "harnesses": list(HARNESS_NAMES), "observed_total": 0,
+    }
+    return _filter_embedded_catalog(catalog, query=query, provider=provider, offset=offset, limit=limit)
 
 
 def fetch_models(problem="goldbach", query="", provider="", offset=0, limit=30, offline=False):
@@ -167,8 +166,11 @@ def fetch_models(problem="goldbach", query="", provider="", offset=0, limit=30, 
             raw = response.read()
             if response.headers.get("Content-Encoding", "").lower() == "gzip":
                 raw = gzip.decompress(raw)
-            return json.loads(raw), "remote"
-    except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError) as exc:
+            payload = json.loads(raw)
+            if not isinstance(payload, dict) or not isinstance(payload.get("models"), list):
+                raise ValueError("missing models array")
+            return payload, "remote"
+    except (OSError, ValueError, EOFError, http.client.HTTPException, zlib.error) as exc:
         try:
             payload = local_model_catalog(query=query, provider=provider, offset=offset, limit=limit)
             print(f"Note: could not reach {SITE}{prefix}/api/models ({exc}); using local catalog.", file=sys.stderr)

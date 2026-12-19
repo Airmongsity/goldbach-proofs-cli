@@ -31,3 +31,7 @@ jobs:
         run: python -B -m unittest discover -s tests -v
       - name: Run research loop script tests
         run: python -B -m unittest discover -s .agents/skills/goldbach-research-loop/scripts -v
+      - name: Check installed commands, models and skill assets outside the checkout
+        run: |
+          python -m pip install --no-deps .
+          python evals/check_install.py

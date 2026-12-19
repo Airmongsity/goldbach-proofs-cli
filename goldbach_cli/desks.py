@@ -15,7 +15,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
-from .v3_control import ApiError, Client, INVISIBLE_CHAR_RE, UnixHTTPConnection
+from .v3_control import CLI_USER_AGENT, ApiError, Client, INVISIBLE_CHAR_RE, UnixHTTPConnection
 
 DESK_SLUG_RE = re.compile(r"^[a-z]+(?:-[a-z]+)*$")
 ROUTE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
@@ -287,7 +287,7 @@ def _http_probe(client: Client, path: str, *, timeout: float = 20.0) -> tuple[in
     """Perform a raw GET request through the Client's base_url or unix_socket."""
     import gzip as _gzip
 
-    headers = {"User-Agent": "goldbach-proofs-cli-v3/2.11.1", "Accept-Encoding": "gzip"}
+    headers = {"User-Agent": CLI_USER_AGENT, "Accept-Encoding": "gzip"}
     if client.token:
         headers["Authorization"] = f"Bearer {client.token}"
     elif getattr(client, "contributor_pass", ""):

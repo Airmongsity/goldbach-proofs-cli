@@ -33,6 +33,7 @@ from .config import (
     pending_claim_path,
     submission_telemetry,
 )
+from .discovery import register_commands
 from .http_auth import desk, ensure_contributor_pass, post_control_plane_hard_flag, release_quietly
 from .models import fetch_models, lint_model_id, print_models
 from .catalogue import (
@@ -85,18 +86,24 @@ def _heartbeat_auth(problem, handle):
 
 
 def main():
+    launcher = Path(sys.argv[0]).name.lower()
+    prog = {"goldbach-cli.exe": "goldbach-cli", "goldbach-cli": "goldbach-cli",
+            "__main__.py": "python -m goldbach_cli"}.get(launcher, "goldbach_cli.py")
     if len(sys.argv) >= 2 and sys.argv[1] == "v3":
-        v3_control_main(sys.argv[2:], prog="goldbach_cli.py v3")
+        v3_control_main(sys.argv[2:], prog=f"{prog} v3")
         return
     if len(sys.argv) >= 2 and sys.argv[1] == "mcp":
-        mcp_server_main(sys.argv[2:], prog="goldbach_cli.py mcp")
+        mcp_server_main(sys.argv[2:], prog=f"{prog} mcp")
         return
     parser = argparse.ArgumentParser(
-        prog="goldbach_cli.py",
+        prog=prog,
         description="Goldbach Research CLI | 选题、准备 Lean 模板、保密提交与核验",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Start here (Python 3.10+):\n"
+            "  doctor                          Inspect this setup without going online\n"
+            "  skills list                     Find bundled agent instructions\n"
+            "  mcp --list-tools                Inspect MCP tool schemas without starting a server\n"
             "  auth                            Sign in as a contributor with GitHub CLI\n"
             "  tasks --compact --limit 5       Shortlist open tasks (add --problem DESK)\n"
             "  prepare ID                      Read the frozen statement and template\n"
@@ -108,6 +115,7 @@ def main():
     )
     parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     modes = parser.add_subparsers(dest="action", required=True)
+    register_commands(modes)
     auth = modes.add_parser("auth", help="authorize the current GitHub CLI account for submissions")
     auth.add_argument("--problem", default="goldbach", help="problem desk slug, default goldbach")
     auth.add_argument("--refresh", action="store_true", help="request a new pass even if the cached pass has not expired")
@@ -332,6 +340,9 @@ def main():
         if not worker_argv:
             parser.error("heartbeat requires a worker command after --")
     args = parser.parse_args(argv)
+    if hasattr(args, "discover"):
+        args.discover(args)
+        return
     if getattr(args, "problem", None) is not None and not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", args.problem):
         parser.error("Provide a valid problem slug.")
     if getattr(args, "gap", None) is not None and not GAP_ID.fullmatch(args.gap):
@@ -347,7 +358,7 @@ def main():
             parser.error("Desk --status/--cancel cannot be combined with --v3-token, --replace or --leck. "
                          "For v3 use v3 status or v3 cancel with the submission ID.")
     if args.action == "v3":
-        v3_control_main(args.v3_args, prog="goldbach_cli.py v3")
+        v3_control_main(args.v3_args, prog=f"{prog} v3")
         return
     if args.action == "leck":
         rc = leck_command(args)
