@@ -108,7 +108,7 @@ class DirectSubmissionTests(unittest.TestCase):
         gap = {"id": "L-goldbach-cut-" + suffix, "module": module, "file": entry, "statement": "True"}
         source = self.root / entry
         source.parent.mkdir(parents=True)
-        source.write_text(f"import Mathlib\ntheorem {module} : True := trivial\n", encoding="utf-8")
+        source.write_text(f"import Mathlib\ntheorem {module} : True := trivial\n", encoding="utf-8", newline="\n")
         self.path = archive_submit._state_file_for(self.root, gap["id"])
 
         def invoke(*flags):

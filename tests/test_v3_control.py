@@ -69,7 +69,12 @@ class V3ControlTests(unittest.TestCase):
             outside = root / "Outside.lean"
             outside.write_bytes(b"import Mathlib\n")
             link = folder / "Helper.lean"
-            link.symlink_to(outside)
+            try:
+                link.symlink_to(outside)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) != 1314:
+                    raise
+                self.skipTest("Windows account lacks permission to create a symlink")
             with self.assertRaises(SystemExit) as ctx:
                 v3_control.collect_submission_files(folder, "Main.lean")
             self.assertIn(str(link), str(ctx.exception))

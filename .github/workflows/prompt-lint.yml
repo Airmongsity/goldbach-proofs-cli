@@ -2,32 +2,32 @@ name: Prompt Lint & Unit Tests
 
 on:
   pull_request:
-    paths:
-      - ".agents/skills/**"
-      - "README.md"
-      - "evals/**"
-      - "tests/test_prompt_lint.py"
-      - ".github/workflows/prompt-lint.yml"
   push:
-    branches:
-      - main
-    paths:
-      - ".agents/skills/**"
-      - "README.md"
-      - "evals/**"
-      - "tests/test_prompt_lint.py"
-      - ".github/workflows/prompt-lint.yml"
+    branches: [main]
 
 permissions:
   contents: read
 
 jobs:
   lint-and-test:
-    runs-on: ubuntu-latest
+    name: ${{ matrix.os }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+        python: ["3.10", "3.13"]
+    env:
+      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python }}
       - name: Run prompt lint and CLI unit tests
-        run: python -m unittest discover -s tests -v
+        run: python -B -m unittest discover -s tests -v
+      - name: Run research loop script tests
+        run: python -B -m unittest discover -s .agents/skills/goldbach-research-loop/scripts -v
