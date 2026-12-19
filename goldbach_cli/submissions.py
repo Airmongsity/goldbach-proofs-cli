@@ -23,7 +23,9 @@ from pathlib import Path
 from .config import (
     LEASE_TOKEN,
     REPO,
+    SITE,
     TELEMETRY_FIELDS,
+    check_lease_site,
     _RETRYABLE_STATUS,
     authenticated_login,
     cli_command,
@@ -71,7 +73,7 @@ def claim(path, requested, problem, kind="prove", candidates=None):
     if problem not in (None, "goldbach") or (requested and not requested.startswith("L-goldbach-")):
         problems = json.loads(command("git", "show", f"{base}:research/problems.json"))
         if problem is None:
-            generated = re.fullmatch(r"L-([a-z]+(?:-[a-z]+)*)-cut-[0-9a-f]{24}", requested or "")
+            generated = re.fullmatch(r"L-([a-z0-9]+(?:-[a-z0-9]+)*)-cut-[0-9a-f]{24}", requested or "")
             problem = generated[1] if generated else next((slug for slug, config in problems.items()
                             if any(task["id"] == requested for task in config["gaps"])), None)
             if problem is None and requested:
@@ -91,6 +93,7 @@ def claim(path, requested, problem, kind="prove", candidates=None):
             pending = json.loads(pending_file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             pending = {}
+        check_lease_site(pending)
         old_token = pending.get("token") if isinstance(pending, dict) else None
         if isinstance(old_token, str) and LEASE_TOKEN.fullmatch(old_token):
             same_request = (
@@ -108,7 +111,7 @@ def claim(path, requested, problem, kind="prove", candidates=None):
     if token is None:
         token = secrets.token_urlsafe(32)
         save(pending_file, {
-            "token": token, "handle": handle, "problem": problem, "gap": requested, "kind": kind, "candidates": candidates,
+            "token": token, "site": SITE, "handle": handle, "problem": problem, "gap": requested, "kind": kind, "candidates": candidates,
         })
     record_user_lease(token, handle=handle, problem=problem, gap=requested, kind=kind)
     request = {"handle": handle, "kind": kind, "token": token}
@@ -146,7 +149,7 @@ def claim(path, requested, problem, kind="prove", candidates=None):
 
     branch = f"goldbach/{gap['id']}/{secrets.token_hex(4)}"
     state = {
-        "base": base, "branch": branch, "handle": handle, "gap": gap, "kind": kind,
+        "base": base, "site": SITE, "branch": branch, "handle": handle, "gap": gap, "kind": kind,
         "token": lease["token"], "problem": problem, "route_id": response.get("route_id"),
     }
     try:

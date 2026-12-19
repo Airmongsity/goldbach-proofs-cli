@@ -18,6 +18,7 @@ from pathlib import Path
 from .config import (
     LEASE_TOKEN,
     RELEASE_REASONS,
+    SITE,
     authenticated_login,
     cli_command,
     command,
@@ -62,6 +63,7 @@ def recover_lease(
             matching = [
                 item for item in entries
                 if isinstance(item, dict)
+                and item.get("site", SITE) == SITE
                 and str(item.get("handle", "")).casefold() == handle.casefold()
                 and item.get("problem", "goldbach") == problem
                 and (not gap or item.get("gap") in (None, gap))

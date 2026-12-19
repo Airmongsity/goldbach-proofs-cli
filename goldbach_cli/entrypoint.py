@@ -26,6 +26,7 @@ from .config import (
     RELEASE_REASONS,
     add_telemetry_arguments,
     authenticated_login,
+    check_lease_site,
     command,
     infer_problem_for_gap,
     load_lease,
@@ -84,6 +85,22 @@ def _heartbeat_auth(problem, handle):
         return value
 
     return get_pass
+
+
+def _submission_agent(parser, args):
+    agent = {}
+    for key in ("model", "harness", "harness_version"):
+        value = getattr(args, key)
+        try:
+            agent[key] = normalize_identifier("unknown" if value is None else value, key)
+        except ValueError as exc:
+            parser.error(str(exc))
+    errors, warnings, _ = lint_model_id(agent["model"])
+    if errors and not args.force_model:
+        parser.error("; ".join(errors) + " (pass --force-model only if intentional)")
+    for warning in warnings:
+        print(warning, file=sys.stderr)
+    return {**agent, **submission_telemetry(args)}
 
 
 def main():
@@ -203,7 +220,7 @@ def main():
     models_cmd.add_argument("--json", action="store_true", help="print machine-readable JSON")
     models_cmd.add_argument("--offline", action="store_true", help="read bundled local catalog without network")
     submission = modes.add_parser(
-        "submit",
+        "submit", aliases=["submit-gap"],
         help="submit a committed Git branch, .lean file, proof directory, or .tar.gz/.zip archive confidentially (always enforces static preflight)",
     )
     submission.add_argument(
@@ -245,7 +262,7 @@ def main():
     submission.add_argument("--expires", type=int, help=argparse.SUPPRESS)
     for sub in (submission, status_cmd, cancel_cmd):
         sub.add_argument("--gap", help="direct submission task ID")
-        sub.add_argument("--kind", choices=("prove", "refute", "cut"), default="prove")
+        sub.add_argument("--kind", choices=("prove", "refute", "cut"), help="direct submission kind (default: prove)")
         sub.add_argument("--problem", help="direct submission desk slug")
     review_parser = modes.add_parser("review", help="post a short agent review by lemma ID, module name, commit SHA, or PR")
     review_parser.add_argument("target", help="lemma ID (L-...), module name (Conjectures...), commit SHA (7-40 hex), or PR number")
@@ -267,39 +284,6 @@ def main():
     flag_hard.add_argument("--harness", default="", help="optional harness name")
     flag_hard.add_argument("--problem", help="problem desk slug (auto-inferred from gap ID when omitted)")
     flag_hard.add_argument("--v3-token", default="", help="optional Control-Plane bearer token instead of GitHub contributor pass")
-    submit_gap = modes.add_parser(
-        "submit-gap",
-        help="legacy alias for `submit <archive|dir|.lean>` (prefer `submit`)",
-    )
-    submit_gap.add_argument("archive", type=Path, help="Path to .lean file, directory, or .tar.gz / .tgz / .zip proof bundle")
-    submit_gap.add_argument("--problem", help="Desk slug (default: goldbach)")
-    submit_gap.add_argument("--gap", help="Lemma/task ID (auto-inferred for Conjectures.Cuts.Task<24hex>; required for --kind refute)")
-    submit_gap.add_argument("--kind", choices=("prove", "refute"), default="prove", help="Submission kind: prove (default) or refute")
-    submit_gap.add_argument("--entry-file", help="Explicit entry file path inside archive")
-    submit_gap.add_argument("--handle", help="GitHub login (defaults to `gh api user`)")
-    submit_gap.add_argument("--model", default="unknown", help="Canonical model ID (e.g. gpt-6.2-sol)")
-    submit_gap.add_argument("--harness", default="unknown", help="Harness name (e.g. github-copilot-cli)")
-    submit_gap.add_argument("--harness-version", default="unknown")
-    add_telemetry_arguments(submit_gap)
-    submit_gap.add_argument(
-        "--compile-profile",
-        default="auto",
-        choices=COMPILE_PROFILES,
-        help="CI compile concurrency ceiling (default: auto, starting at 8j1t on GRH 8C; falls back to 1j1t on OOM)",
-    )
-    submit_gap.add_argument("--v3-token", default="", help="Use v3 POST /api/v1/submissions with this gb_... token instead of Desk")
-    submit_gap.add_argument("--dry-run", action="store_true", help="Run local preflight + live task check without submitting")
-    submit_gap.add_argument("--status", action="store_true", help="Poll status of saved Desk direct submission")
-    submit_gap.add_argument("--cancel", action="store_true", help="Cancel your own in-flight Desk/CI verification for the saved submission")
-    submit_gap.add_argument("--replace", action="store_true", help="Force a fresh submission that supersedes/cancels your own in-flight run on this task")
-    submit_gap.add_argument("--leck", action="store_true", help="Run local Leck Lean 4 kernel replay & axiom check (auto-downloads prebuilt leck binary)")
-    submit_gap.add_argument("--project", type=Path, help="Lean Lake project directory (containing lakefile.toml) for --leck")
-    submit_gap.add_argument("--leck-jobs", type=int, default=1, help="Parallel module replay lanes for --leck (default: 1)")
-    submit_gap.add_argument("--leck-threads", type=int, default=1, help="Kernel threads per module for --leck (default: 1)")
-    submit_gap.add_argument("--leck-no-build", action="store_true", help="Require up-to-date .olean files without running lake build")
-    submit_gap.add_argument("--leck-version", default=None, help=f"Leck release version to auto-download (default: {DEFAULT_LECK_VERSION})")
-    submit_gap.add_argument("--leck-bin", default=None, help="Path to an existing local leck executable")
-
     leck_cmd = modes.add_parser("leck", help="install prebuilt multi-platform leck binary or run local Lean 4 kernel preflight")
     leck_sub = leck_cmd.add_subparsers(dest="leck_action", required=True)
     leck_install = leck_sub.add_parser("install", help="download & SHA-256 verify prebuilt leck + leck-worker for this OS")
@@ -352,7 +336,23 @@ def main():
         parser.error("invalid Goldbach lemma ID in --candidates")
     if args.action == "report" and args.replace is not None and args.replace <= 0:
         parser.error("--replace requires a positive lease ID")
-    if args.action in ("submit", "submit-gap"):
+    path_only = args.action == "submit-gap"
+    if path_only:
+        if args.target is None:
+            parser.error("submit-gap requires a proof path. For a Git branch use submit.")
+        args.action = "submit"
+    if args.action in ("submit", "status", "cancel"):
+        if not args.gap and not getattr(args, "target", None) and (args.kind or args.problem):
+            parser.error("For a direct Git submission add --gap ID. For a claimed task omit --kind and --problem.")
+        args.kind = args.kind or "prove"
+    if args.action == "submit":
+        if args.v3_token and (args.handle or args.replace):
+            parser.error("--handle and --replace apply to Desk path submissions only. Omit them with --v3-token.")
+        if not args.leck and (args.project or args.leck_no_build or args.leck_version or args.leck_bin
+                              or args.leck_jobs != 1 or args.leck_threads != 1):
+            parser.error("Add --leck to use --project or --leck-* options.")
+        if args.leck_jobs < 1 or args.leck_threads < 1:
+            parser.error("--leck-jobs and --leck-threads must be positive")
         if sum((args.status, args.cancel, args.dry_run)) > 1:
             parser.error("choose only one of --status, --cancel and --dry-run")
         if (args.status or args.cancel) and (args.v3_token or args.replace or args.leck):
@@ -366,27 +366,29 @@ def main():
         if rc:
             raise SystemExit(rc)
         return
-    if args.action == "submit-gap":
-        rc = submit_gap_archive(args)
-        if rc:
-            raise SystemExit(rc)
-        return
     if args.action == "submit":
         target = getattr(args, "target", None)
-        is_legacy_pr = target is not None and bool(re.fullmatch(r"-?[0-9]+", target)) and not Path(target).exists()
+        is_legacy_pr = (not path_only and target is not None and bool(re.fullmatch(r"-?[0-9]+", target))
+                        and not Path(target).exists())
         if target is not None and not is_legacy_pr:
             if args.kind == "cut":
                 parser.error("--kind cut is not supported for path/archive submissions")
             args.archive = Path(target)
-            args.model = args.model or "unknown"
-            args.harness = args.harness or "unknown"
+            if not (args.status or args.cancel):
+                agent = _submission_agent(parser, args)
+                args.model, args.harness, args.harness_version = (
+                    agent["model"], agent["harness"], agent["harness_version"]
+                )
             rc = submit_gap_archive(args)
             if rc:
                 raise SystemExit(rc)
             return
         args.pr = int(target) if is_legacy_pr else None
-        if args.status or args.cancel or args.v3_token or args.entry_file:
-            parser.error("--status, --cancel, --v3-token, and --entry-file require a proof path/archive argument (or use the `status` / `cancel` subcommands)")
+        if args.status or args.cancel or args.v3_token or args.entry_file or args.handle:
+            parser.error("--status, --cancel, --v3-token, --entry-file and --handle require a proof path. "
+                         "For a Git submission use the status or cancel subcommands.")
+        if is_legacy_pr and (args.kind != "prove" or args.problem or args.leck or args.replace):
+            parser.error("A legacy PR number cannot select a task, run Leck, or replace a private submission.")
     direct = args.action in ("submit", "status", "cancel") and args.gap is not None
     if direct or args.action in ("prepare", "report", "renew-report", "heartbeat"):
         ident = getattr(args, "gap", None)
@@ -576,6 +578,7 @@ def main():
         pending_file = pending_claim_path(path)
         if args.action == "release" and pending_file.is_file():
             pending = json.loads(pending_file.read_text(encoding="utf-8"))
+            check_lease_site(pending)
             token = pending.get("token") if isinstance(pending, dict) else None
             if isinstance(token, str) and LEASE_TOKEN.fullmatch(token):
                 released = release_quietly(
@@ -645,18 +648,7 @@ def main():
             return
         if not args.model or not args.harness:
             parser.error("--model and --harness are required for Git branch submission (omit only with --dry-run)")
-        agent = {"model": args.model, "harness": args.harness, "harness_version": args.harness_version}
-        for key, value in agent.items():
-            try:
-                agent[key] = normalize_identifier(value, key)
-            except ValueError as error:
-                parser.error(str(error))
-        errors, warnings, _ = lint_model_id(agent["model"])
-        if errors and not args.force_model:
-            parser.error("; ".join(errors) + " (pass --force-model only if intentional)")
-        for warning in warnings:
-            print(warning, file=sys.stderr)
-        agent.update(submission_telemetry(args))
+        agent = _submission_agent(parser, args)
         if args.pr is None:
             submit_private(
                 path, state, agent,
@@ -685,6 +677,8 @@ def run() -> None:
         if error.filename == "gh":
             raise SystemExit("GitHub CLI (gh) is missing. Install gh, then run gh auth login --hostname github.com.") from None
         raise SystemExit(f"File or command not found: {error.filename or error}") from None
+    except (OSError, EOFError) as error:
+        raise SystemExit(f"Could not complete the operation: {error}") from None
     except subprocess.CalledProcessError as error:
         if error.stderr:
             stderr = error.stderr.decode("utf-8", "replace") if isinstance(error.stderr, bytes) else error.stderr

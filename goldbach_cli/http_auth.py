@@ -463,6 +463,7 @@ def record_user_lease(token, *, handle, problem, gap=None, kind="prove"):
         entries = [item for item in entries if isinstance(item, dict) and item.get("token") != token]
         entries.append({
             "token": token,
+            "site": SITE,
             "handle": handle.lower(),
             "problem": problem,
             "gap": gap,

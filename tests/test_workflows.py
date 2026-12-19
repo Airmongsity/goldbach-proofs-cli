@@ -90,6 +90,16 @@ class HeartbeatCommands(unittest.TestCase):
                 ("submit", "proof.zip", "--status", "--v3-token", "test"),
                 ("submit", "proof.zip", "--gap", "../demo"),
                 ("submit-gap", "proof.zip", "--problem", "../demo"),
+                ("submit-gap",),
+                ("submit", "proof.zip", "--v3-token", "test", "--handle", "alice"),
+                ("submit", "proof.zip", "--v3-token", "test", "--replace"),
+                ("submit", "--handle", "alice"),
+                ("submit", "proof.zip", "--project", "."),
+                ("submit", "proof.zip", "--leck", "--leck-jobs", "0"),
+                ("submit-gap", "proof.zip", "--model", "codex"),
+                ("submit", "proof.zip", "--model", "codex"),
+                ("cancel", "--problem", "erdos"),
+                ("status", "--kind", "refute"),
             ]:
                 with self.subTest(args=args), self.assertRaises(SystemExit) as err:
                     invoke(*args)
@@ -229,6 +239,25 @@ class PathSubmissionCommands(unittest.TestCase):
         self.proof = Path(tmp.name) / "my proof.lean"
         self.proof.write_bytes(b"import Mathlib\ntheorem Conjectures.Erdos.Demo : True := trivial\n")
         self.args = ["submit", str(self.proof), "--gap", GAP["id"], "--problem", "erdos"]
+
+    def test_legacy_path_alias_cannot_turn_digits_into_a_pr_number(self):
+        with patch.object(entrypoint, "submit_gap_archive", return_value=0) as submit:
+            invoke("submit-gap", "1234", "--model", "DEMO", "--harness", "codex", "--harness-version", "V2")
+            args = submit.call_args.args[0]
+            self.assertEqual(args.archive, Path("1234"))
+            self.assertEqual((args.model, args.harness, args.harness_version), ("demo", "codex", "v2"))
+
+    def test_existing_receipt_rejects_another_user_before_auth_or_upload(self):
+        path = archive_submit._state_file_for(self.proof, GAP["id"])
+        path.write_text(json.dumps({"token": "original", "handle": "alice"}), encoding="utf-8")
+        with patch.object(archive_submit, "desk", return_value={"gap": GAP, "kind": "prove"}) as api, (
+            patch.object(archive_submit, "ensure_contributor_pass", side_effect=AssertionError)
+        ):
+            for extra in ([], ["--cancel"], ["--replace"]):
+                with self.subTest(extra=extra), self.assertRaisesRegex(SystemExit, "another account"):
+                    invoke(*self.args, "--handle", "Bob", *extra)
+            self.assertEqual([c.args[0] for c in api.call_args_list], ["prepare-task", "prepare-task"])
+        self.assertEqual(json.loads(path.read_bytes())["token"], "original")
 
     def test_closed_or_unavailable_target_never_passes_or_uploads(self):
         for error in [http_auth.DeskRefusal("prepare-task", 409, "task_closed"), SystemExit("network")]:

@@ -205,6 +205,13 @@ def save(path, state):
         Path(temporary).unlink(missing_ok=True)
 
 
+def check_lease_site(state):
+    # Older receipts predate the site field. Keep them readable in existing checkouts.
+    if isinstance(state, dict) and state.get("site", SITE) != SITE:
+        raise SystemExit("This checkout has a receipt for another site. Restore its GOLDBACH_SITE "
+                         "or use a separate proof checkout.")
+
+
 def load_lease(path):
     """Read the lease state, explaining a corrupt file instead of raising JSONDecodeError."""
     try:
@@ -212,7 +219,9 @@ def load_lease(path):
     except (OSError, ValueError) as error:
         why = f"{type(error).__name__}: {error}"
     else:
-        if isinstance(state, dict) and {"token", "gap"} <= set(state):
+        if (isinstance(state, dict) and isinstance(state.get("token"), str) and state["token"]
+                and isinstance(state.get("gap"), dict)):
+            check_lease_site(state)
             return state
         why = "it is missing the token/gap fields"
     raise SystemExit(
@@ -265,7 +274,7 @@ def infer_problem_for_gap(requested, problem):
         return problem
     if not requested or requested.startswith("L-goldbach-"):
         return "goldbach"
-    generated = re.fullmatch(r"L-([a-z]+(?:-[a-z]+)*)-cut-[0-9a-f]{24}", requested)
+    generated = re.fullmatch(r"L-([a-z0-9]+(?:-[a-z0-9]+)*)-cut-[0-9a-f]{24}", requested)
     if generated:
         return generated[1]
     # The CLI and proof repository are separate checkouts.

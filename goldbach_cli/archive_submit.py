@@ -234,7 +234,7 @@ def _state_file_for(source_path: Path, gap_id: str, kind: str = "prove") -> Path
     return base_dir / f".submit-state-{gap_id}{suffix}.json"
 
 
-def _load_state(path: Path, gap_id: str, kind: str, problem: str) -> dict:
+def _load_state(path: Path, gap_id: str, kind: str, problem: str, handle: str | None = None) -> dict:
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -247,6 +247,9 @@ def _load_state(path: Path, gap_id: str, kind: str, problem: str) -> dict:
     for key, value in (("site", SITE), ("problem", problem), ("gap", gap_id), ("kind", kind)):
         if key in state and state[key] != value:
             raise SystemExit(f"Receipt {key} does not match this request. Check GOLDBACH_SITE, --problem, --gap and --kind.")
+    if handle and state.get("handle") and str(state["handle"]).casefold() != handle.strip().casefold():
+        raise SystemExit(f"Receipt at {path} belongs to another account. Use the original handle "
+                         "or a separate source folder for a new submission.")
     return state
 
 
@@ -302,7 +305,7 @@ def submit_gap_archive(args: Any) -> int:
     problem = infer_problem_for_gap(gap_id, args.problem)
     state_file = _state_file_for(source, gap_id, kind)
     if lookup:
-        st = _load_state(state_file, gap_id, kind, problem)
+        st = _load_state(state_file, gap_id, kind, problem, args.handle)
         if args.status:
             info = desk("status", {}, token=st["token"], problem=problem)
         else:
@@ -456,6 +459,7 @@ def submit_gap_archive(args: Any) -> int:
         return 0
 
     handle = _resolve_handle(args.handle)
+    prior = _load_state(state_file, gap_id, kind, problem, handle) if state_file.is_file() else None
     auth_pass = ensure_contributor_pass(problem, handle)
     status_cmd = _status_command(source, gap_id, kind, problem)
     metadata = {
@@ -468,8 +472,8 @@ def submit_gap_archive(args: Any) -> int:
         "source_sha256": source_sha256,
         "compile_profile": compile_profile,
     }
-    if state_file.is_file():
-        st = _load_state(state_file, gap_id, kind, problem)
+    if prior is not None:
+        st = prior
         need_fresh_token = (
             bool(getattr(args, "replace", False))
             or bool(st.get("cancelled"))

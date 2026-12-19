@@ -258,15 +258,25 @@ def prepared_task(ident, kind, problem, base=None, cut_id=None):
 
 def direct_receipt(git_dir, args):
     head = command("git", "rev-parse", "HEAD")
-    key = hashlib.sha256("\n".join([args.problem, args.gap, args.kind, head]).encode()).hexdigest()
-    path = git_dir / f"goldbach-direct-{key}.json"
-    if path.is_file():
-        return path, None
+    parts = [args.problem, args.gap, args.kind, head]
+
+    def receipt_path(keys):
+        key = hashlib.sha256("\n".join(keys).encode()).hexdigest()
+        return git_dir / f"goldbach-direct-{key}.json"
+
+    path = receipt_path([SITE, *parts])
+    for candidate in (path, receipt_path(parts)):  # Existing receipts used an unscoped filename.
+        if candidate.is_file():
+            return candidate, None
     if args.action in ("status", "cancel"):
         raise SystemExit("No direct submission receipt for this task at the current commit. "
                          "Check --problem, --kind and HEAD. For a claim use status without --gap. "
                          "For an archive use submit PATH --gap ID --status.")
-    base = command("git", "merge-base", "HEAD", "origin/main")
+    try:
+        base = command("git", "merge-base", "HEAD", "origin/main")
+    except subprocess.CalledProcessError:
+        raise SystemExit("Git could not find a common base with origin/main. Check the proof remote and "
+                         "fetch its main branch and enough history, or use submit PATH --gap ID.") from None
     cut_id = None
     if args.kind == "cut":
         added = command("git", "diff", "--diff-filter=A", "--name-only", base, head)
@@ -277,6 +287,7 @@ def direct_receipt(git_dir, args):
     gap = prepared_task(args.gap, args.kind, args.problem, base, cut_id)
     state = {
         "direct": True,
+        "site": SITE,
         "problem": args.problem,
         "kind": args.kind,
         "gap": gap,
