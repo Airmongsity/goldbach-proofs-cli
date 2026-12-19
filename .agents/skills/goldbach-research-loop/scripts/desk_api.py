@@ -18,7 +18,7 @@ import urllib.request
 sys.dont_write_bytecode = True          # keep the skill directory clean
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import desk_auth  # noqa: E402
-from desk_response import read_text  # noqa: E402
+from desk_response import emit, read_text  # noqa: E402
 import mols_release_gate as release_gate  # noqa: E402
 
 
@@ -306,6 +306,8 @@ def _parser():
         if name == "auth":
             p.add_argument("id")
         p.add_argument("--desk", required=name == "routing", help="one desk slug, e.g. erdos")
+        if name in ("tasks", "routing"):
+            p.add_argument("--out", help="save a new UTF-8 JSON file only for a complete read")
         if name in ("tasks", "search"):
             p.add_argument("--status", choices=("all", "open", "proved", "refuted", "closed"),
                            default="open" if name == "tasks" else "all")
@@ -318,6 +320,8 @@ def _parser():
                        ("patch", "write task metadata"), ("close", "close a task")):
         p = command(name, desc)
         p.add_argument("id")
+        if name == "job":
+            p.add_argument("--wait", action="store_true", help="wait for the job verdict without resubmission")
         if name == "patch":
             p.add_argument("file")
         if name == "close":
@@ -341,7 +345,8 @@ def main(argv):
         rows, report = fetch_all_tasks(args.status, args.limit, query=getattr(args, "keyword", None),
                                        summary=args.summary, desk=desk)
         if cmd == "tasks":
-            print(json.dumps(rows, ensure_ascii=False, indent=1))
+            if not args.out or report["complete"]:
+                emit(json.dumps(rows, ensure_ascii=False, indent=1), args.out)
         else:
             _print_compact(rows)
         print(json.dumps(report, ensure_ascii=False), file=sys.stderr)
@@ -354,7 +359,7 @@ def main(argv):
         from parent_target import routing_observation
         rows, report = fetch_all_tasks("all", desk=desk)
         result = routing_observation(desk, rows, report)
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        emit(json.dumps(result, ensure_ascii=False, indent=2), args.out if report["complete"] else None)
         return 0 if report["complete"] else 1
     if cmd == "routes":
         query = "?" + urllib.parse.urlencode({"desk": desk}) if desk else ""
@@ -377,7 +382,20 @@ def main(argv):
     if cmd == "task":
         return _emit(*call("GET", "/api/v1/tasks/" + key))
     if cmd == "job":
-        return _emit(*call("GET", "/api/v1/jobs/" + key))
+        while True:
+            code, text = call("GET", "/api/v1/jobs/" + key)
+            if code != 200 or not args.wait:
+                return _emit(code, text)
+            try:
+                job = json.loads(text)
+            except ValueError:
+                return _emit(code, text)
+            if not isinstance(job, dict) or job.get("state") not in ("queued", "running"):
+                _emit(code, text)
+                result = job.get("result") if isinstance(job, dict) else None
+                return 0 if (isinstance(result, dict) and job.get("state") == "completed"
+                             and result.get("verdict") == "accepted") else 1
+            time.sleep(2)
     if cmd == "auth":
         prefix = "" if not desk or desk == "goldbach" else "/problems/" + desk
         return _emit(*call("GET", prefix + "/api/task?lemma=" + key, tok=""))

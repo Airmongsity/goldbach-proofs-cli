@@ -5,6 +5,8 @@ import io
 import json
 import os
 import sys
+import tempfile
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -116,6 +118,23 @@ class SurveyTests(unittest.TestCase):
             with patch.object(api, "call", side_effect=pages):
                 _, report = api.fetch_all_tasks("all", desk="a")
             self.assertFalse(report["complete"])
+
+    def test_incomplete_walk_cannot_write_a_clean_looking_export(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(api, "call", return_value=(401, "{}")), (
+            redirect_stderr(io.StringIO())
+        ):
+            out = Path(tmp) / "tasks.json"
+            self.assertEqual(api.main(["tasks", "--out", str(out)]), 1)
+            self.assertFalse(out.exists())
+
+    def test_wait_reports_actual_verdict_using_get_only(self):
+        for verdict, expected in (("accepted", 0), ("rejected", 1)):
+            with patch.object(api, "call", side_effect=[
+                (200, '{"state":"running"}'),
+                (200, json.dumps({"state": "completed", "result": {"verdict": verdict}})),
+            ]) as request, patch("time.sleep"), redirect_stdout(io.StringIO()):
+                self.assertEqual(api.main(["job", "job_synthetic", "--wait"]), expected)
+                self.assertEqual([c.args for c in request.call_args_list], [("GET", "/api/v1/jobs/job_synthetic")] * 2)
 
     def test_public_overview_alone_cannot_pass_preflight(self):
         for code, expected in ((200, 0), (401, 1)):

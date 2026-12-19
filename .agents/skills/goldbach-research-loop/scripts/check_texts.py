@@ -11,6 +11,7 @@ hard rule means the text must be rewritten, because the desk validates the
 statement string and the texts are read by people who cannot see your notes.
 
 Usage:
+  python check_texts.py --tasks <tasks.json>  # check embedded bilingual fields
   python check_texts.py --tasks <tasks.json> --texts <texts.py>
   python check_texts.py --tasks <tasks.json> --texts-json <texts.json>
 
@@ -112,7 +113,7 @@ def inspect_texts(v):
 
 
 def load_texts(path):
-    if path.endswith(".json"):
+    if path.lower().endswith(".json"):
         with open(path, encoding="utf-8-sig") as fh:
             return json.load(fh)
     spec = importlib.util.spec_from_file_location("_texts", path)
@@ -124,14 +125,14 @@ def load_texts(path):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tasks", required=True)
-    ap.add_argument("--texts")
-    ap.add_argument("--texts-json")
+    source = ap.add_mutually_exclusive_group()
+    source.add_argument("--texts", help="trusted local Python TEXTS mapping or JSON")
+    source.add_argument("--texts-json", help="independent JSON mapping to compare with the embedded fields")
     a = ap.parse_args()
 
     src = a.texts or a.texts_json
-    if not src:
-        ap.print_help()
-        return 1
+    if a.texts_json and not a.texts_json.lower().endswith(".json"):
+        ap.error("--texts-json expects a JSON file")
 
     with open(a.tasks, encoding="utf-8-sig") as fh:
         tasks = json.load(fh)
@@ -143,7 +144,13 @@ def main():
         return 1
     ids = [t["id"] for t in tasks]
     task_map = {t["id"]: t for t in tasks}
-    texts = load_texts(src)
+    try:
+        texts = load_texts(src) if src else {tid: extract_texts(task)[0] for tid, task in task_map.items()}
+    except (ValueError, OSError) as exc:
+        print("[HARD] " + str(exc))
+        return 1
+    if not src:
+        print("Checking embedded bilingual fields only. No separate author mapping compared.")
     if len(task_map) != len(ids) or not isinstance(texts, dict):
         print("[HARD] duplicate task ID or invalid text mapping")
         return 1

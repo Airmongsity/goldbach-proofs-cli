@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
 """Deterministic initial-score (points_base) calculator and quantifier auditor.
 
-Standard library only, and write-free: every mode prints its output to stdout
-and creates nothing on disk.  Redirect stdout into a file under your own round
-directory if you want to keep the scored JSON or Markdown report.
+Standard library only. Print to stdout by default. Use --out for a new UTF-8
+file in your round directory. Existing evidence files are never overwritten.
 
 The five-component 1..150 integer rubric encoded here is documented in
 references/task-scoring-rubric.md.
@@ -13,12 +12,14 @@ Usage:
   python score_tasks.py --tasks <tasks.json> --format report
   python score_tasks.py --tasks <tasks.json> --format json
   python score_tasks.py --tasks <tasks.json> --format payload
+  python score_tasks.py --tasks <tasks.json> --format batch --out batch.json
   python score_tasks.py --tasks <tasks.json> --format md
 
 Modes:
   report   Human-readable tier summary, per-task breakdown, and trap check.
   json     Full task list enriched with `points_base` and `scoring_breakdown`.
   payload  Public fields only, with a checked score and one difficulty prefix.
+  batch    A single desk-scoped request for the release gate and both clients.
   md       Markdown scoring report (sub-tier summary + task-by-task table).
 
 Accepts a JSON task array, one object or {"tasks": [...]}, UTF-8 with optional BOM.
@@ -36,6 +37,7 @@ import sys
 
 sys.dont_write_bytecode = True          # keep the skill directory clean
 
+from desk_response import emit
 from task_contract import BANDS, project, validate_dependencies, validate_row, verify_external, scan_precedence_trap
 
 MACHINERY_PTS = {
@@ -370,6 +372,22 @@ def strip_for_payload(scored, dependencies=None):
     return out
 
 
+def batch_envelope(rows):
+    """Build exactly the body that both research publishers submit for one batch."""
+    if not 1 <= len(rows) <= 10:
+        raise ValueError("use 1..10 tasks per reviewed request, in dependency order")
+    desk = rows[0].get("desk")
+    if not desk or any(row.get("desk") != desk for row in rows):
+        raise ValueError("all rows must name the same desk")
+    positions = {row["id"]: i for i, row in enumerate(rows)}
+    for i, row in enumerate(rows):
+        if any(positions.get(dep, -1) >= i for dep in row.get("depends_on", [])):
+            raise ValueError("place dependencies first for " + row["id"])
+        if row.get("role") == "target" and row.get("challenge_only") is not True:
+            raise ValueError("review challenge_only for the open target " + row["id"])
+    return {"desk": desk, "tasks": rows}
+
+
 def unique_object(items):
     obj = {}
     for key, val in items:
@@ -445,14 +463,15 @@ def main():
     ap.add_argument("--dependencies", help="all-status JSON by ID for already proved external inputs")
     ap.add_argument(
         "--format",
-        choices=("report", "json", "payload", "md"),
+        choices=("report", "json", "payload", "batch", "md"),
         default="report",
-        help="Output format printed to stdout (write-free)",
+        help="Use batch for a complete reviewable request and payload for a bare task list",
     )
+    ap.add_argument("--out", help="save a new UTF-8 file without overwriting")
     args = ap.parse_args()
 
     try:
-        tasks = load_records(args.tasks, payload=args.format == "payload")
+        tasks = load_records(args.tasks, payload=args.format in ("payload", "batch"))
         scored = score_batch(tasks)
         if any("G" in row.get("rubric_codes", {}) for row in tasks):
             print("Ignoring manual G. Dependency credit is computed from this batch.", file=sys.stderr)
@@ -467,24 +486,26 @@ def main():
 
     if defects:
         print("Q0 / precedence flags: " + ", ".join(defects), file=sys.stderr)
-        if args.format == "payload":
+        if args.format in ("payload", "batch"):
             return 1
     if args.format == "json":
-        print(json.dumps(scored, ensure_ascii=False, indent=2, allow_nan=False))
-    elif args.format == "payload":
+        emit(json.dumps(scored, ensure_ascii=False, indent=2, allow_nan=False), args.out)
+    elif args.format in ("payload", "batch"):
         try:
             snapshot = None
             if args.dependencies:
                 with open(args.dependencies, encoding="utf-8-sig") as fh:
                     snapshot = json.load(fh, object_pairs_hook=unique_object)
             payload = strip_for_payload(scored, snapshot)
+            if args.format == "batch":
+                payload = batch_envelope(payload)
         except (OSError, ValueError) as exc:
             ap.error(str(exc))
-        print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
+        emit(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False), args.out)
     elif args.format == "md":
-        print(render_markdown(scored))
+        emit(render_markdown(scored), args.out)
     else:
-        print(render_report(scored))
+        emit(render_report(scored), args.out)
 
     return 1 if defects else 0
 

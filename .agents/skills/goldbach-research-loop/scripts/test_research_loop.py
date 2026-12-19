@@ -287,5 +287,52 @@ class Example(unittest.TestCase):
         self.assertTrue(all(t["scoring_breakdown"]["Q"][0] != "Q0" for t in scored))
         self.assertEqual([t["role"] for t in scores.strip_for_payload(scored)], ["lemma", "target"])
 
+    def test_generated_batch_matches_both_publishers_and_is_not_implicitly_approved(self):
+        import check_texts
+        import score_tasks as scores
+        import mols_release_gate as gate
+        import publish_tasks as publisher
+        import sys
+        import tempfile
+        root = Path(__file__).resolve().parents[1]
+        draft = str(root / "examples" / "sample-batch.json")
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "五流 batch.json"
+            command = ["score_tasks", "--tasks", draft, "--format", "batch", "--out", str(output)]
+            with patch.object(sys, "argv", ["check_texts", "--tasks", draft]), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(check_texts.main(), 0)
+            with patch.object(sys, "argv", command):
+                self.assertEqual(scores.main(), 0)
+                with self.assertRaisesRegex(SystemExit, "already exists"):
+                    scores.main()
+            body = gate.load(output)
+            desk, tasks = publisher.load_batch(output)
+            self.assertEqual(body, publisher.envelope(tasks, desk))
+            self.assertEqual(desk, "five-flow")
+            self.assertTrue(tasks[1]["challenge_only"])
+            self.assertNotIn("rubric_codes", tasks[0])
+            review = gate.skeleton(body, publisher.PRODUCTION)
+            gates = review["tasks"][tasks[1]["id"]]["gates"]
+            self.assertEqual(gates["track_b_routing"]["routing"]["ordinary_claim_excluded"], "UNKNOWN")
+            self.assertEqual(gates["preview"]["request_sha256"], gate.digest(body))
+            with patch.dict(os.environ, {"GOLDBACH_RELEASE_REVIEW": ""}):
+                with self.assertRaisesRegex(ValueError, "Release blocked"):
+                    gate.enforce(body, publisher.PRODUCTION, False)
+
+    def test_publisher_respects_staging_and_rejects_unrecognized_sites(self):
+        import publish_tasks as publisher
+        with (
+            patch.dict(os.environ, {"GOLDBACH_BASE": publisher.STAGING}),
+            patch.object(publisher, "Client") as client,
+            patch.object(publisher, "credential", return_value="test"),
+        ):
+            self.assertEqual(publisher.main(["whoami"]), 0)
+            client.assert_called_once_with(publisher.STAGING, "test")
+        with patch.dict(os.environ, {"GOLDBACH_BASE": "https://other.invalid"}), (
+            patch.object(publisher, "credential", side_effect=AssertionError)
+        ), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(publisher.main(["whoami"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

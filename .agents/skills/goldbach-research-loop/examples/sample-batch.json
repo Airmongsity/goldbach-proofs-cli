@@ -33,6 +33,7 @@
       "id": "L-five-flow-target-oddness-six-cyclic-six",
       "track": "B",
       "role": "target",
+      "challenge_only": true,
       "tier": "research",
       "status_kind": "open_conjecture",
       "route_id": "five-flow-oddness-and-balanced-valuations",

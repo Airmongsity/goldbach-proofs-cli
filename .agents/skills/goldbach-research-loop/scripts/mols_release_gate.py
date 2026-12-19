@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from desk_response import emit
 from mols_workflow import scope_check
 from task_contract import validate_row, validate_dependencies, verify_external, check_stub_statement, check_stub_log
 
@@ -436,14 +437,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("template", "preview", "commit"))
     parser.add_argument("payload")
-    parser.add_argument("--base", default="https://www.goldbach.tech")
+    parser.add_argument("--base", default=os.environ.get("GOLDBACH_BASE") or "https://www.goldbach.tech")
+    parser.add_argument("--out", help="save a new UTF-8 JSON file")
     parser.add_argument("--review")
     args = parser.parse_args()
     raw = load(args.payload)
     if args.action == "template":
-        print(json.dumps(skeleton(raw, args.base), ensure_ascii=False, indent=2))
+        emit(json.dumps(skeleton(raw, args.base), ensure_ascii=False, indent=2), args.out)
     else:
         blocked = issues(raw, args.base, args.action == "commit", args.review, all_desks=True)
-        print(json.dumps({"status": "HOLD" if blocked else "PASS", "blocked": blocked},
-                         ensure_ascii=False, indent=2))
+        emit(json.dumps({"status": "HOLD" if blocked else "PASS", "blocked": blocked},
+                        ensure_ascii=False, indent=2), args.out)
         raise SystemExit(1 if blocked else 0)
