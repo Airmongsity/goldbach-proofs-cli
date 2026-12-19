@@ -77,8 +77,11 @@ class DiscoveryTests(unittest.TestCase):
             self.assertEqual(target.read_text(encoding="utf-8"), "local edits")
 
     def test_source_export_ignores_local_state_and_rejects_nested_destination(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(discovery, "skills_root", return_value=Path(tmp)):
-            skill = Path(tmp) / "goldbach-cli"
+        # Use different spellings of the same root, as on Windows with 8.3 temp paths.
+        with tempfile.TemporaryDirectory(dir=".") as tmp, patch.object(
+            discovery, "skills_root", return_value=Path(Path(tmp).name)
+        ):
+            skill = Path(tmp).resolve() / "goldbach-cli"
             skill.mkdir()
             for name in ("SKILL.md", ".env", "auth.json", "local.txt"):
                 (skill / name).touch()

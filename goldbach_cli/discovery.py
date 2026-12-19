@@ -71,8 +71,10 @@ def skills_command(args):
         print((source / "SKILL.md").read_text(encoding="utf-8"), end="")
         return
 
+    # Resolve both sides so Windows short paths and other aliases compare equally.
+    source = source.resolve()
     destination = args.dest.expanduser().resolve() / args.name
-    if destination == source or destination.is_relative_to(source):
+    if destination.is_relative_to(source):
         raise SystemExit("Select a skills directory outside the bundled skill.")
     try:
         shutil.copytree(source, destination, ignore=_export_filter(source))
