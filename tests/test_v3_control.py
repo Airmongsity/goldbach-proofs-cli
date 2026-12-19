@@ -373,6 +373,72 @@ class V3ControlTests(unittest.TestCase):
         self.assertIn("/api/v1/tasks?desk=erdos&limit=5&summary=1", probed_paths)
         self.assertFalse(any(p.endswith("/api/tasks") or "/api/tasks?" in p for p in probed_paths))
 
+    def test_build_client_auto_falls_back_to_cached_contributor_pass(self) -> None:
+        cached = "u1.42.alice.9999999999." + "a" * 64
+        with (
+            patch("goldbach_cli.v3_control.load_config", return_value={}),
+            patch("goldbach_cli.v3_control.load_latest_cached_contributor_pass", return_value=cached),
+            patch.dict("os.environ", {}, clear=True),
+        ):
+            # Official URL gets cached contributor pass when no Bearer token is set
+            c_default = v3_control.build_client(argparse.Namespace())
+            self.assertEqual(c_default.token, "")
+            self.assertEqual(c_default.contributor_pass, cached)
+
+            # Mirror URL (movan.tech/goldbach) also gets cached contributor pass
+            c_mirror = v3_control.build_client(argparse.Namespace(url="https://www.movan.tech/goldbach"))
+            self.assertEqual(c_mirror.contributor_pass, cached)
+
+            # Arbitrary third-party URL does NOT receive cached contributor pass
+            c_other = v3_control.build_client(argparse.Namespace(url="https://other.example"))
+            self.assertEqual(c_other.contributor_pass, "")
+
+            # Explicit --contributor-pass works for any URL
+            c_exp = v3_control.build_client(argparse.Namespace(url="https://other.example", contributor_pass="u1.7.bob.999." + "b" * 64))
+            self.assertTrue(c_exp.contributor_pass.startswith("u1.7.bob."))
+
+            # Explicit Bearer token takes precedence over cached contributor pass
+            c_tok = v3_control.build_client(argparse.Namespace(token="gb_tok_123"))
+            self.assertEqual(c_tok.token, "gb_tok_123")
+            self.assertEqual(c_tok.contributor_pass, "")
+
+    def test_catalogue_list_tasks_and_http_probe_work_with_contributor_pass_only(self) -> None:
+        from goldbach_cli import catalogue, desks
+
+        cpass = "u1.42.alice.9999999999." + "c" * 64
+        client = v3_control.Client("https://test.example", token="", contributor_pass=cpass)
+        fake_resp = MagicMock()
+        fake_resp.__enter__.return_value.status = 200
+        fake_resp.__enter__.return_value.headers = {"Content-Type": "application/json"}
+        fake_resp.__enter__.return_value.read.return_value = json.dumps({
+            "total": 1,
+            "limit": 100,
+            "offset": 0,
+            "tasks": [{"id": "L-goldbach-pass-1", "desk": "goldbach", "points": 5, "readiness": "ready"}],
+        }).encode("utf-8")
+
+        with (
+            patch.object(v3_control, "build_client", return_value=client),
+            patch.object(v3_control, "urlopen", return_value=fake_resp) as mock_open,
+        ):
+            res = catalogue.list_tasks("goldbach", 100, compact=True)
+        self.assertEqual(res["tasks"][0]["id"], "L-goldbach-pass-1")
+        req = mock_open.call_args.args[0]
+        self.assertEqual(req.get_header("X-goldbach-auth"), cpass)
+        self.assertIsNone(req.get_header("Authorization"))
+
+        # desks._http_probe also forwards X-Goldbach-Auth when no Bearer token is set
+        probe_resp = MagicMock()
+        probe_resp.__enter__.return_value.status = 200
+        probe_resp.__enter__.return_value.headers = {"Content-Type": "application/json"}
+        probe_resp.__enter__.return_value.read.return_value = b'{"tasks":[]}'
+        with patch.object(desks, "urlopen", return_value=probe_resp) as mock_probe_open:
+            status, _, _ = desks._http_probe(client, "/api/v1/tasks?desk=goldbach&limit=5&summary=1")
+        self.assertEqual(status, 200)
+        preq = mock_probe_open.call_args.args[0]
+        self.assertEqual(preq.get_header("X-goldbach-auth"), cpass)
+        self.assertIsNone(preq.get_header("Authorization"))
+
 
 if __name__ == "__main__":
     unittest.main()

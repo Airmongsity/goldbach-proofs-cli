@@ -39,6 +39,10 @@ def http_get_json(base_url: str, path: str, retries: int = 5) -> tuple[int, dict
         tok = get_token(verbose=False)
         if tok:
             headers["Authorization"] = f"Bearer {tok}"
+        else:
+            cpass = os.environ.get("GOLDBACH_AUTH_PASS", "").strip()
+            if cpass:
+                headers["X-Goldbach-Auth"] = cpass
     delay = 5.0
     for attempt in range(retries):
         req = urllib.request.Request(url, headers=headers, method="GET")

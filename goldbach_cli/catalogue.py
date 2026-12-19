@@ -62,11 +62,13 @@ def list_tasks(problem, limit, *, ready_only=False, include_challenges=False, fu
     from types import SimpleNamespace
     from . import v3_control
 
-    client = v3_control.build_client(SimpleNamespace(url=SITE))
-    if not client.token:
+    target_url = os.environ.get("GOLDBACH_SITE", "").strip().rstrip("/") or None
+    client = v3_control.build_client(SimpleNamespace(url=target_url))
+    if not client.token and not getattr(client, "contributor_pass", ""):
         raise ValueError(
             "Task listing migrated to authenticated GET /api/v1/tasks. "
-            "Run `gb login --token <token>` or set GB_TOKEN."
+            "Run `python goldbach_cli.py auth` (GitHub contributor pass), "
+            "`gb login --token <token>`, or set GB_TOKEN / GOLDBACH_AUTH_PASS."
         )
 
     use_summary = bool(compact or (not full_statement and limit > v3_control.MAX_FULL_TASK_LIST_LIMIT))
