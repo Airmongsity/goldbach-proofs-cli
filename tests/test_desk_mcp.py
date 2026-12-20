@@ -1167,6 +1167,16 @@ class McpServerTests(unittest.TestCase):
                 entry,
             )
 
+        # desks.validate_task_batch catches case-insensitive derived module collisions locally
+        _, batch_errors = desks.validate_task_batch(
+            "collatz-lab",
+            [
+                {"id": "L-collatz-lab-data-phi", "statement": "True"},
+                {"id": "L-collatz-lab-dataphi", "statement": "1 = 1"},
+            ],
+        )
+        self.assertTrue(any("collides" in err for err in batch_errors), batch_errors)
+
 
 if __name__ == "__main__":
     unittest.main()
