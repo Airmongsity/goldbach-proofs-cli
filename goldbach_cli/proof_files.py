@@ -73,6 +73,8 @@ def read_proof_source(
     file_limit = policy_limit(policy, "max_file_bytes", MAX_FILE_BYTES)
     total_limit = policy_limit(policy, "max_bundle_bytes", MAX_BUNDLE_BYTES)
     files: dict[str, bytes] = {}
+    seen_folded: dict[str, str] = {}
+    seen_dirs: dict[str, str] = {}
     total = 0
 
     def add(name: str, size: int, opener: Callable[[], BinaryIO]) -> None:
@@ -80,6 +82,25 @@ def read_proof_source(
         rel = _member_path(name)
         if rel in files:
             raise SystemExit(f"Duplicate bundle path: {rel}. Keep just one source for each module.")
+        folded = rel.casefold()
+        existing_rel = seen_folded.get(folded)
+        if existing_rel is not None and existing_rel != rel:
+            raise SystemExit(
+                f"Case-insensitive bundle path collision between {existing_rel!r} and {rel!r}. "
+                "Use distinct filenames that do not differ only by letter case."
+            )
+        parts = rel.split("/")
+        for depth in range(1, len(parts)):
+            parent = "/".join(parts[:depth])
+            pfolded = parent.casefold()
+            existing_dir = seen_dirs.get(pfolded)
+            if existing_dir is not None and existing_dir != parent:
+                raise SystemExit(
+                    f"Case-insensitive bundle directory collision between {existing_dir!r} and {parent!r}. "
+                    "Use consistent directory casing."
+                )
+            seen_dirs[pfolded] = parent
+        seen_folded[folded] = rel
         if names_only:
             files[rel] = b""
             return
