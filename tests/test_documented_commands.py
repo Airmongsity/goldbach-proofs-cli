@@ -39,7 +39,7 @@ class DocumentedCommands(unittest.TestCase):
                 self.assertNotIn("--compact", commands[1])
                 request = build.return_value.request
                 request.return_value = {"total": 1, "tasks": [row]}
-                for argv, expected in zip(commands, ([], [row])):
+                for idx, (argv, expected) in enumerate(zip(commands, ([], [row]))):
                     with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()) as output:
                         entrypoint.main()
                     self.assertEqual(json.loads(output.getvalue())["tasks"], expected)
@@ -47,7 +47,12 @@ class DocumentedCommands(unittest.TestCase):
                     params = request.call_args.kwargs["params"]
                     self.assertEqual(params["desk"], "erdos")
                     self.assertEqual(params["ready_only"], "1")
-                    self.assertNotIn("summary", params)
+                    if idx == 0:
+                        self.assertEqual(params["summary"], "1")
+                        self.assertEqual(params["exclude_challenges"], "1")
+                    else:
+                        self.assertNotIn("summary", params)
+                        self.assertNotIn("exclude_challenges", params)
                 self.assertEqual(request.call_count, 2)
                 self.assertEqual(request.call_args.kwargs["params"]["limit"], 20)
 
