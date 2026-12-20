@@ -41,10 +41,23 @@ The examples below use `goldbach-cli`. From source, substitute `python /absolute
 ## Get a proof ready
 
 1. For normal contributor access, sign in to GitHub CLI with `gh auth login --hostname github.com` if necessary. Run `goldbach-cli auth` and follow the device flow. A site-matched v3 credential can also read the task list.
-2. Choose a task. Replace `L-erdos-example` below with an actual returned `id`. Keep the corresponding `desk` throughout the workflow. `--problem` and `--desk` are aliases in the top-level Desk commands.
+2. If you have a task ID, skip both lists and prepare that task. Otherwise, start with ordinary tasks on a desk within the requested scope. `--problem` and `--desk` are aliases in the top-level Desk commands.
 
 ```shell
 goldbach-cli tasks --problem erdos --ready-only --compact --limit 5
+```
+
+If a suitable ordinary task appears, go straight to preparation. If the listing succeeds but is empty or none of the candidates fit, include challenges in one more search on the same desk unless the user requested ordinary tasks only. Keep the original filters and drop `--compact`. If the request fails, resolve the error before continuing. Check credentials on `401` and respect `Retry-After` on `429`. Avoid polling.
+
+```shell
+goldbach-cli tasks --problem erdos --ready-only --include-challenges --full-statement --limit 20
+```
+
+The second list can contain both types. Look for `challenge_only=true`. For a read-only request, report the candidates and stop. For a proof request, choose a feasible challenge based on its prerequisites and existing lemmas, then try a sublemma or a special case. If none looks feasible, explain the specific obstacle. Listing tasks never claims or submits a proof.
+
+Replace `L-erdos-example` with the chosen `id` and use its `desk` throughout.
+
+```shell
 goldbach-cli prepare L-erdos-example --problem erdos --out proof.lean
 ```
 
