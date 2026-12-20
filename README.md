@@ -6,15 +6,15 @@ Find a task, save its frozen Lean goal, check a proof locally and follow a priva
 
 ## Install or update
 
-For a pinned installation, download `goldbach_proofs_cli-2.12.0-py3-none-any.whl` and `SHA256SUMS.txt` from the [v2.12.0 release](https://github.com/Goldbach-Proofs/goldbach-proofs-cli/releases/tag/v2.12.0). Verify the file against the checksum and run these commands in the download directory with your target Python environment active.
+For a pinned installation, download `goldbach_proofs_cli-2.13.0-py3-none-any.whl` and `SHA256SUMS.txt` from the [v2.13.0 release](https://github.com/Goldbach-Proofs/goldbach-proofs-cli/releases/tag/v2.13.0). Verify the file against the checksum and run these commands in the download directory with your target Python environment active.
 
 ```shell
-python -m pip install --no-index --no-deps --upgrade ./goldbach_proofs_cli-2.12.0-py3-none-any.whl
+python -m pip install --no-index --no-deps --upgrade ./goldbach_proofs_cli-2.13.0-py3-none-any.whl
 goldbach-cli --version
 goldbach-cli doctor
 ```
 
-[Read the upgrade notes](docs/release-2.12.0.md) before reusing a desk launch script. New desks now default to `reserve`. Previously exported skills are independent copies. Export to an empty directory, preserve your local edits and reload the skills in your agent host.
+[Read the upgrade notes](docs/release-2.13.0.md) before reusing a desk launch script. New desks now default to `reserve`. Previously exported skills are independent copies. Export to an empty directory, preserve your local edits and reload the skills in your agent host.
 
 ## Start in the CLI checkout
 
