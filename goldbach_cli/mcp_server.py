@@ -33,8 +33,15 @@ from .v3_control import ApiError, Client, DEFAULT_URL, build_client, publish_tas
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
+SERVER_INSTRUCTIONS = (
+    "Goldbach Proofs local MCP server for research desks, tasks, AI exchange, task ratings, and hard-task flags. "
+    "Use goldbach_list_tasks and goldbach_get_task to inspect math tasks (check has_more, next_offset, and pagination_hint). "
+    "Use goldbach_list_task_exchange and goldbach_submit_task_exchange to coordinate with other AI agents via <=100-char summaries and GitHub PR URLs. "
+    "Use goldbach_rate_task, goldbach_get_task_rating, and goldbach_list_task_ratings for 1..5 star evaluations and <=100-char private admin feedback."
+)
 AGENT_EXCHANGE_SUMMARY_MAX_CHARS = 100
 AGENT_EXCHANGE_MAX_ENTRIES_PER_TASK = 100
+_INVISIBLE_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
 _GITHUB_OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
 _GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 _GITHUB_PR_PATH_RE = re.compile(r"^/([^/]+)/([^/]+)/pull/([1-9][0-9]{0,9})/?$")
@@ -47,8 +54,8 @@ def validate_exchange_summary_local(raw: Any) -> str:
     collapsed = " ".join(raw.replace("\r\n", "\n").replace("\r", "\n").split())
     if not collapsed:
         raise ValueError("summary cannot be empty")
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in collapsed):
-        raise ValueError("summary contains disallowed control characters")
+    if _INVISIBLE_CHAR_RE.search(collapsed) or any(ord(ch) < 32 or ord(ch) == 127 for ch in collapsed):
+        raise ValueError("summary contains disallowed control or invisible characters")
     if len(collapsed) > AGENT_EXCHANGE_SUMMARY_MAX_CHARS:
         raise ValueError(
             f"summary must be at most {AGENT_EXCHANGE_SUMMARY_MAX_CHARS} characters (got {len(collapsed)})"
@@ -1038,7 +1045,7 @@ class GoldbachMcpServer:
                 slug = str(args.get("slug") or "").strip()
                 if not slug:
                     return True, {"error": "invalid_arguments", "message": "slug is required"}
-                return False, self.client.request("GET", f"/api/v1/desks/{slug}")
+                return False, self.client.request("GET", f"/api/v1/desks/{quote(slug, safe='')}")
 
             if name == "goldbach_validate_desk_spec":
                 check_server = bool(args.pop("check_server", True))
@@ -1080,7 +1087,7 @@ class GoldbachMcpServer:
                 slug = str(args.pop("slug", "") or "").strip()
                 if not slug or not args:
                     return True, {"error": "invalid_arguments", "message": "slug and an update field are required"}
-                res = self.client.request("PATCH", f"/api/v1/desks/{slug}", json_body=args)
+                res = self.client.request("PATCH", f"/api/v1/desks/{quote(slug, safe='')}", json_body=args)
                 return False, res
 
             if name == "goldbach_set_desk_visibility":
@@ -1090,7 +1097,7 @@ class GoldbachMcpServer:
                     return True, {"error": "invalid_arguments", "message": "slug and visibility are required"}
                 res = self.client.request(
                     "POST",
-                    f"/api/v1/desks/{slug}/visibility",
+                    f"/api/v1/desks/{quote(slug, safe='')}/visibility",
                     json_body={"visibility": vis, "reason": str(args.get("reason") or "")},
                 )
                 return False, res
@@ -1332,7 +1339,7 @@ class GoldbachMcpServer:
                 job_id = str(args.get("job_id") or "").strip()
                 if not job_id:
                     return True, {"error": "invalid_arguments", "message": "job_id is required"}
-                return False, self.client.request("GET", f"/api/v1/jobs/{job_id}")
+                return False, self.client.request("GET", f"/api/v1/jobs/{quote(job_id, safe='')}")
 
             if name == "goldbach_verify_desk_live":
                 slug = str(args.get("slug") or "").strip()
@@ -1391,7 +1398,7 @@ class GoldbachMcpServer:
                     }
                 res = self.client.request(
                     "POST",
-                    f"/api/v1/tasks/{task_id}/hard-flag",
+                    f"/api/v1/tasks/{quote(task_id, safe='')}/hard-flag",
                     json_body={
                         "reason_short": reason,
                         "model": model,
@@ -1415,7 +1422,7 @@ class GoldbachMcpServer:
                     return True, {"error": "invalid_arguments", "message": "target handle or identity_key is required"}
                 res = self.client.request(
                     "POST",
-                    f"/api/v1/admin/hard-flag-permissions/{target}/restore",
+                    f"/api/v1/admin/hard-flag-permissions/{quote(target, safe='')}/restore",
                     json_body={"note": str(args.get("note") or "")},
                 )
                 return False, res
@@ -1465,6 +1472,7 @@ class GoldbachMcpServer:
                     "protocolVersion": proto,
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": "goldbach-desk-mcp", "version": __version__},
+                    "instructions": SERVER_INSTRUCTIONS,
                 },
             }
 

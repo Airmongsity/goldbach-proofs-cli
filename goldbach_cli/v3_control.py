@@ -120,6 +120,8 @@ def api_request(url, headers, *, method="GET", body=None):
 
 def _json_object(raw: bytes, status: int, encoding: str) -> dict:
     """Do not turn an HTML login page, truncated gzip or JSON error into a successful response."""
+    if status in (202, 204) and not raw.strip():
+        return {}
     try:
         if encoding.strip().lower() == "gzip":
             raw = gzip.decompress(raw)

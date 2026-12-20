@@ -1118,6 +1118,55 @@ class McpServerTests(unittest.TestCase):
             self.assertEqual(real, ["M lean/Conjectures/Ember/DataPhiPart1.lean"])
             self.assertEqual(ignored, [])
 
+    def test_mcp_instructions_url_escaping_invisible_chars_and_202_empty(self) -> None:
+        from goldbach_cli import archive_submit, ratings
+
+        fake_client = MagicMock()
+        fake_client.base_url = "https://www.goldbach.tech"
+        fake_client.unix_socket = ""
+        fake_client.request.return_value = {"restored": True}
+        server = mcp_server.GoldbachMcpServer(fake_client)
+
+        init_resp = server.handle_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}
+        )
+        self.assertIn("instructions", init_resp["result"])
+        self.assertIn("goldbach_rate_task", init_resp["result"]["instructions"])
+
+        # Identity keys like "github:12345" must be URL-escaped in path segments
+        is_err, res = server.call_tool(
+            "goldbach_restore_hard_flag_permission",
+            {"target": "github:12345", "note": "ok"},
+        )
+        self.assertFalse(is_err, res)
+        fake_client.request.assert_called_once_with(
+            "POST",
+            "/api/v1/admin/hard-flag-permissions/github%3A12345/restore",
+            json_body={"note": "ok"},
+        )
+
+        # Invisible / zero-width characters rejected locally before network
+        with self.assertRaisesRegex(ValueError, "invisible"):
+            mcp_server.validate_exchange_summary_local("hello\u200bworld")
+        with self.assertRaisesRegex(ValueError, "invisible"):
+            ratings.validate_rating_feedback("good\ufefftask")
+
+        # Empty 202/204 responses parse cleanly as {} instead of invalid_response
+        self.assertEqual(v3_control._json_object(b"", 202, ""), {})
+        self.assertEqual(v3_control._json_object(b"", 204, ""), {})
+
+        # archive_submit.validate_bundle catches case-insensitive path collisions directly
+        entry = "lean/Conjectures/Goldbach/Foo.lean"
+        with self.assertRaisesRegex(SystemExit, "case-insensitive path collision"):
+            archive_submit.validate_bundle(
+                {
+                    entry: b"import Mathlib\ntheorem Conjectures.Goldbach.Foo : True := trivial\n",
+                    "lean/Conjectures/Goldbach/Foo/Helper.lean": b"import Mathlib\n",
+                    "lean/Conjectures/Goldbach/Foo/helper.lean": b"import Mathlib\n",
+                },
+                entry,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import re
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import quote
 
+from . import config
 from .config import (
     GAP_ID,
     HARNESS_NAMES,
-    SITE,
     authenticated_login,
     infer_problem_for_gap,
     normalize_identifier,
@@ -21,6 +22,7 @@ from . import v3_control
 TASK_RATING_MIN_STARS = 1
 TASK_RATING_MAX_STARS = 5
 TASK_RATING_FEEDBACK_MAX_CHARS = 100
+_INVISIBLE_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
 TASK_RATING_LABELS = (
     "all",
     "none",
@@ -47,8 +49,8 @@ def validate_rating_feedback(raw: Any) -> str:
     if not isinstance(raw, str):
         raise ValueError("feedback must be a string")
     collapsed = " ".join(raw.replace("\r\n", "\n").replace("\r", "\n").split())
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in collapsed):
-        raise ValueError("feedback contains disallowed control characters")
+    if _INVISIBLE_CHAR_RE.search(collapsed) or any(ord(ch) < 32 or ord(ch) == 127 for ch in collapsed):
+        raise ValueError("feedback contains disallowed control or invisible characters")
     if len(collapsed) > TASK_RATING_FEEDBACK_MAX_CHARS:
         raise ValueError(
             f"feedback must be at most {TASK_RATING_FEEDBACK_MAX_CHARS} characters (got {len(collapsed)})"
@@ -58,11 +60,12 @@ def validate_rating_feedback(raw: Any) -> str:
 
 def _rating_client(*, bearer_token: str = "", require_auth: bool = False, problem: str = "goldbach"):
     token = (bearer_token or "").strip()
-    client = v3_control.build_client(SimpleNamespace(url=SITE, token=token or None))
+    site_url = config.SITE
+    client = v3_control.build_client(SimpleNamespace(url=site_url, token=token or None))
     if require_auth and not client.token and not getattr(client, "contributor_pass", ""):
         handle = authenticated_login()
         auth_pass = ensure_contributor_pass(problem, handle)
-        client = v3_control.build_client(SimpleNamespace(url=SITE, contributor_pass=auth_pass))
+        client = v3_control.build_client(SimpleNamespace(url=site_url, contributor_pass=auth_pass))
     return client
 
 

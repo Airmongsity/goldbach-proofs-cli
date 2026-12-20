@@ -50,6 +50,28 @@ def _member_path(name: str) -> str:
     return rel
 
 
+def case_collision_path(paths) -> tuple[str, str] | None:
+    """Return the first pair of distinct paths colliding case-insensitively (file or parent dir)."""
+    seen_files: dict[str, str] = {}
+    seen_dirs: dict[str, str] = {}
+    for raw in paths:
+        rel = str(raw).replace("\\", "/")
+        folded = rel.casefold()
+        existing = seen_files.get(folded)
+        if existing is not None and existing != rel:
+            return (existing, rel)
+        seen_files[folded] = rel
+        parts = rel.split("/")
+        for depth in range(1, len(parts)):
+            parent = "/".join(parts[:depth])
+            pfolded = parent.casefold()
+            existing_dir = seen_dirs.get(pfolded)
+            if existing_dir is not None and existing_dir != parent:
+                return (existing_dir, parent)
+            seen_dirs[pfolded] = parent
+    return None
+
+
 def _entry_path(path: Path) -> str:
     for candidate in (path.as_posix(), path.resolve().as_posix()):
         pos = candidate.rfind("lean/Conjectures/")
