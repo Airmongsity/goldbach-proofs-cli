@@ -17,20 +17,32 @@ description: >-
 
 ## 找题和冻结目标
 
-已知任务可直接 `prepare`。需要选题时，每轮列一次候选，避免循环刷列表。以下 `L-erdos-example` 是示意值，执行前用返回的真实 `id` 替换，并把所有 `--problem erdos` 同步替换为对应 `desk`。不要从多段题号猜研究台。
+优先遵守用户指定的研究台、题型和数量限制。有题号就跳过列表，按该题和研究台 `prepare`。只找挑战题时直接用第二条查询。只要求查阅时只读并报告结果，不开始证明。以下用 `erdos` 和 `L-erdos-example` 举例，执行前换成实际 `desk` 和 `id`。不要从多段题号猜研究台。
+
+`tasks` 需要贡献者授权或匹配站点的 v3 凭据。`GOLDBACH_SITE` 控制 Desk，`GB_URL` 控制 v3。缺少授权或遇到 `401` 时核对站点和 `gh auth status`，获准后用 `goldbach-cli auth`，失效时用 `auth --refresh`。遇到 `429` 按 `Retry-After` 等待。查询失败不能当作无题，也不要改查挑战题。不要在对话或日志中展示密钥。
+
+**自由选题时先选普通题。** 在用户允许的范围内选定研究台，需要时用 `goldbach-cli v3 desk list --json` 查看各台。查一次普通题，结合前提、`points`、已有工具和可行路线选题。可用 `goldbach-cli v3 show L-erdos-example` 查看详情。有合适的普通题就按 ID 取模板，无需再查列表。
 
 ```bash
-goldbach-cli v3 desk list --json
 goldbach-cli tasks --problem erdos --ready-only --compact --limit 10
+```
+
+**没有合适的普通题时，继续看挑战题。** 若查询成功但 `tasks` 为空或候选都不适合，默认在同一研究台再查一次，保留 `--ready-only` 等原有限制，去掉 `--compact`。用户限定只做普通题时跳过这一步。不要循环刷列表。
+
+```bash
+goldbach-cli tasks --problem erdos --ready-only --include-challenges --full-statement --limit 20
+```
+
+第二份列表可能混有普通题。用 `challenge_only=true` 识别挑战题。`hard_flag` 只表示难度，不能据此判假。用户要求解题时，评估依赖和可复用的引理，选一道可行的挑战题，按 ID 取模板，先尝试证明一个关键子引理或验证一个特例。若仍无可行候选，说明本次查了哪些题、具体卡在哪里。不要自动认领或提交。
+
+```bash
 goldbach-cli prepare L-erdos-example --problem erdos
 goldbach-cli imports GreenTao --limit 10 --json
 ```
 
-1. `tasks` 需要贡献者授权或匹配站点的 v3 凭据。缺少授权时检查 `gh auth status`，获准后用 `goldbach-cli auth`，失效时用 `auth --refresh`。`GOLDBACH_SITE` 控制 Desk，`GB_URL` 控制 v3，先核对目标站点。不要在对话或日志中展示密钥。
-2. 尊重用户的选题范围。允许自由选题时可在 `goldbach`、`erdos` 等台之间比较 `points`、准备度、已有工具及可行路线。`hard_flag` 是难度信息，不能据此判假。`--compact` 用于初筛，详细信息用 `v3 show L-erdos-example` 或 `prepare`。只有明确研究挑战题时才加 `--include-challenges`，需要完整字段可加 `--full-statement`。
-3. 保存 `gap.id`、`gap.file`、`gap.module`、`gap.statement`、`gap.imports` 和 `template`。`prepare` 默认输出 JSON。需要新建文件时用 `goldbach-cli prepare L-erdos-example --problem erdos --out proof.lean`，只将模板写入 UTF-8、LF 格式的新文件，已有文件不会被覆盖。不要把 JSON 重定向为 Lean 文件。保留冻结类型和定理名，替换占位证明。
-4. `imports` 搜索 `verified-imports.json`。在证明仓库核对源文件、定理签名、前提和任务允许的 `import`，尤其是 `ResearchSupport.GRH` 等条件模块。模块已验证不代表可直接推出目标。遇到困难先尝试复用、拆引理或改变证明策略。
-5. 若有反例，用 `prepare L-erdos-example --problem erdos --kind refute` 重新取反驳目标，预检、直交和查状态全程带 `--kind refute`。不要手改正向模块名。`cut` 仅用于 Git 拆分路径。
+1. 保存 `gap.id`、`gap.file`、`gap.module`、`gap.statement`、`gap.imports` 和 `template`。`prepare` 默认输出 JSON。需要新建文件时用 `goldbach-cli prepare L-erdos-example --problem erdos --out proof.lean`，只将模板写入 UTF-8、LF 格式的新文件，已有文件不会被覆盖。不要把 JSON 重定向为 Lean 文件。保留冻结类型和定理名，替换占位证明。
+2. `imports` 搜索 `verified-imports.json`。在证明仓库核对源文件、定理签名、前提和任务允许的 `import`，尤其是 `ResearchSupport.GRH` 等条件模块。模块已验证不代表可直接推出目标。遇到困难先尝试复用、拆引理或改变证明策略。
+3. 若有反例，用 `prepare L-erdos-example --problem erdos --kind refute` 重新取反驳目标，预检、直交和查状态全程带 `--kind refute`。不要手改正向模块名。`cut` 仅用于 Git 拆分路径。
 
 ## 按来源选择一条路径
 
