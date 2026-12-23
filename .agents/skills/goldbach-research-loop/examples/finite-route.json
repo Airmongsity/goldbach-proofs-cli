@@ -1,0 +1,30 @@
+{
+  "desk": "goldbach",
+  "route": "bounded-goldbach-98",
+  "root": "bounded",
+  "imports": [
+    "Mathlib.Data.Nat.Prime.Basic",
+    "Mathlib.Data.Finset.Union",
+    "Mathlib.Order.Interval.Finset.Nat"
+  ],
+  "nodes": {
+    "bounded": {
+      "goal": "∀ n : ℕ, 4 ≤ n → n ≤ 98 → Even n → ∃ p q : ℕ, Nat.Prime p ∧ Nat.Prime q ∧ p + q = n",
+      "needs": [
+        "hCover"
+      ],
+      "proof": "by\n  intro n h4 h98 he\n  have hn : n ∈ (Finset.Ico 4 100).filter Even :=\n    Finset.mem_filter.mpr ⟨Finset.mem_Ico.mpr ⟨h4, by omega⟩, he⟩\n  obtain ⟨p, hp, himage⟩ := Finset.mem_biUnion.mp\n    (hCover hn)\n  obtain ⟨q, hq, hsum⟩ := Finset.mem_image.mp himage\n  have primes : ∀ k ∈ ({2, 3, 5, 7, 19} : Finset ℕ), Nat.Prime k := by decide\n  exact ⟨p, q, primes p hp, (Finset.mem_filter.mp hq).2, hsum⟩"
+    },
+    "hCover": {
+      "goal": "((Finset.Ico 4 100).filter Even) ⊆ ({2, 3, 5, 7, 19} : Finset ℕ).biUnion (fun p => ((Finset.range 100).filter Nat.Prime).image (fun q => p + q))",
+      "proof": "Conjectures.Goldbach.FiniteWitnessTranslateThrough98",
+      "task": {
+        "declaration": "Conjectures.Goldbach.FiniteWitnessTranslateThrough98",
+        "id": "L-goldbach-finite-witness-translate-through-98",
+        "statement_sha256": "ce74427fb02643edb0ce980a8da7c60e9a10bc11edc5ef0cf28c4707bb21014f",
+        "path": "lean/Conjectures/Goldbach/FiniteWitnessTranslateThrough98.lean",
+        "sha256": "63726691a1945460f032b00248194cb06953453939b99edf2d9ea286a38ee78b"
+      }
+    }
+  }
+}

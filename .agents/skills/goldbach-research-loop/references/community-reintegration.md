@@ -17,6 +17,8 @@
 
 ## 与定时巡检衔接（触发入口）
 
+有可信本地 Lean 计划时，可按[总定理试代入](parent-replay.md)在独立复核后逐题试接。把本次实际使用的声明与版本、剩余参数、失配位置写进原回接记录。失败时保留上次可比较的基线，条件证明仍需标出前提。脚本不替代第 2、3 步的人审。
+
 十阶 MOLS 的 [执行版 §3](mols-execution.md#3-单题回接恢复与计功) 用既有 `watch-state.json` 保留“待处理／核验中／已核验／已接回”，有单题就可核，不等 P2。直接收到的材料也可在同一记录登记，恢复先看 pending；现有台账仍记录人审和贡献，不新建平行队列。
 
 当使用 [scripts/watch_desks.py](../scripts/watch_desks.py) 做定期只读巡检并触发 `P0`（反例证伪）、`P1`（Track B 证出）或 `P2`（整条路线 Track A 清空），或 `reintegration_action` 指示存在待处理单题回接（含 `pending_reintegration` 非空）时，以该次产出的 `LATEST-WATCH-REPORT.md` 与 `latest-watch-result.json`（含题号、`canonical_submission_id` 与冻结哈希）作为本模式的输入起点，仍须严格走完上述 4 步真实核验与代入；平台状态变为 `proved`/`refuted` 本身不替代独立核验或母题结案。回接完成后的下一波拆题、门禁与授权内发布交回 [主流程](../SKILL.md) 执行。

@@ -16,7 +16,7 @@ description: >-
 | 拆题、设计研究路线 | [研究尺子](references/research-ruler.md)和[拆题产出](references/decomposition-deliverables.md) | 给出真实缺口、可复用输入和依赖图，缺少证据的项标待核 |
 | 审稿、评分、试用样例 | 下方本地流程及[文本规则](references/statement-and-text-rules.md)、[评分说明](references/task-scoring-rubric.md) | 交付本地文件和问题清单，不发网络预演 |
 | 发题、调整路线 | [拆题与独审](references/difficulty-and-review-guide.md)、[接口契约](references/desk-api-contract.md)、[身份与权限](references/auth-and-secrets.md) | 只执行本批授权的阶段，收件回执和通过结果分开报告 |
-| 只读巡检、验收或回接 | [巡检](references/desk-watch-and-loop.md)、[社区回接](references/community-reintegration.md) | 核对实际证明与母题剩余义务，不建台、不发题、不写站、不改积分或署名 |
+| 只读巡检、验收或回接 | [巡检](references/desk-watch-and-loop.md)、[社区回接](references/community-reintegration.md)、[Lean 总定理试代入](references/parent-replay.md) | 核对实际证明与母题剩余义务，不建台、不发题、不写站、不改积分或署名 |
 
 ## 找到可运行的脚本
 

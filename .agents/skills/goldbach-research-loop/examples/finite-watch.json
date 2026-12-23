@@ -1,0 +1,14 @@
+{
+  "desks": [
+    {
+      "slug": "goldbach",
+      "baseline_snapshot": "arc-tasks.json",
+      "parent_replays": [
+        {
+          "path": "finite-route.json",
+          "sha256": "0bd975ab0336388d0ce0ce79cf5ba5eaf77de3e715f2bc233884885d546e2fc7"
+        }
+      ]
+    }
+  ]
+}

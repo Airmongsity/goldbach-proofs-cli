@@ -1,0 +1,62 @@
+{
+  "desk": "goldbach",
+  "route": "effective-arc-98",
+  "root": "strong",
+  "imports": [
+    "Mathlib.Data.Nat.Prime.Basic",
+    "Mathlib.Data.Finset.Union",
+    "Mathlib.Order.Interval.Finset.Nat",
+    "Mathlib.Data.Nat.Log",
+    "Mathlib.Analysis.SpecialFunctions.Integrals.Basic",
+    "Mathlib.Tactic.Linarith",
+    "Mathlib.Tactic.Ring",
+    "Mathlib.Tactic.FunProp",
+    "Mathlib.Tactic.NormNum"
+  ],
+  "sources": [
+    {
+      "path": "research/strong-goldbach.lean",
+      "sha256": "b92bd6e243bfd24f98ddac9335a1094053347a89c2a49a0ece6da6df85afdd51"
+    },
+    {
+      "path": "lean/Conjectures/Goldbach/LogCorrelationIff.lean",
+      "sha256": "93b67883178ae3e8fcd30467dc5030848974bce78c7cb3e91ad031dd1f171a5e"
+    },
+    {
+      "path": "lean/Conjectures/Goldbach/EffectiveArcEndpointBridge.lean",
+      "sha256": "2434feb1df10ed065738b9cf417267d004d8d60ad3477b82d2d7dc99f99b2a41"
+    }
+  ],
+  "setup": "noncomputable def weight98 (k : ℕ) : ℝ :=\n  if Nat.Prime k then Real.log (k : ℝ) else 0\n\ndef Finite98 : Prop :=\n  ∀ n : ℕ, 4 ≤ n → n ≤ 98 → Even n →\n    0 < Finset.sum (Finset.range (n + 1)) (fun p => weight98 p * weight98 (n - p))\n\ndef arcs98 (n : ℕ) : Set ℝ :=\n  let Q := (Nat.log 2 (n + 2)) ^ 2\n  {t : ℝ | ∃ q a : ℕ, 1 ≤ q ∧ q ≤ Q ∧ a ≤ q ∧ Nat.Coprime a q ∧\n    |t - (a : ℝ) / (q : ℝ)| ≤ (Q : ℝ) / ((q : ℝ) * (n : ℝ))}\n\nnoncomputable def integrand98 (n : ℕ) (t : ℝ) : ℂ :=\n  let E (x : ℝ) := Complex.exp (((2 * Real.pi * x : ℝ) : ℂ) * Complex.I)\n  let S := Finset.sum (Finset.range (n + 1))\n    (fun k => (weight98 k : ℂ) * E ((k : ℝ) * t))\n  S ^ 2 * E (-(n : ℝ) * t)\n\ndef Major98 : Prop :=\n  ∀ n : ℕ, 98 < n → Even n → (1 / 144 : ℝ) * (n : ℝ) ≤\n    (intervalIntegral ((arcs98 n).indicator (integrand98 n)) (0 : ℝ) 1 MeasureTheory.volume).re\n\ndef Minor98 : Prop :=\n  ∀ n : ℕ, 98 < n → Even n → -((1 / 144 : ℝ) / 2 * (n : ℝ)) ≤\n    (intervalIntegral ((arcs98 n)ᶜ.indicator (integrand98 n)) (0 : ℝ) 1 MeasureTheory.volume).re",
+  "nodes": {
+    "strong": {
+      "goal": "StrongGoldbach",
+      "needs": [
+        "hf",
+        "ha",
+        "hi"
+      ],
+      "proof": "by\n  apply strongGoldbach_iff_primeMass.mpr\n  exact Conjectures.Goldbach.EffectiveArcEndpointBridge 98 (1 / 144 : ℝ)\n    (by decide) (by norm_num) hf ha hi"
+    },
+    "hf": {
+      "goal": "Finite98",
+      "label": "4 ≤ n ≤ 98 的偶数，真素数对数权重和为正",
+      "proof": "by\n  intro n h4 h98 he\n  apply (Conjectures.Goldbach.LogCorrelationIff n).mpr\n  have hn : n ∈ (Finset.Ico 4 100).filter Even :=\n    Finset.mem_filter.mpr ⟨Finset.mem_Ico.mpr ⟨h4, by omega⟩, he⟩\n  obtain ⟨p, hp, himage⟩ := Finset.mem_biUnion.mp\n    (Conjectures.Goldbach.FiniteWitnessTranslateThrough98 hn)\n  obtain ⟨q, hq, hsum⟩ := Finset.mem_image.mp himage\n  have primes : ∀ k ∈ ({2, 3, 5, 7, 19} : Finset ℕ), Nat.Prime k := by decide\n  exact ⟨p, q, primes p hp, (Finset.mem_filter.mp hq).2, hsum⟩",
+      "task": {
+        "declaration": "Conjectures.Goldbach.FiniteWitnessTranslateThrough98",
+        "id": "L-goldbach-finite-witness-translate-through-98",
+        "statement_sha256": "ce74427fb02643edb0ce980a8da7c60e9a10bc11edc5ef0cf28c4707bb21014f",
+        "path": "lean/Conjectures/Goldbach/FiniteWitnessTranslateThrough98.lean",
+        "sha256": "63726691a1945460f032b00248194cb06953453939b99edf2d9ea286a38ee78b"
+      }
+    },
+    "ha": {
+      "goal": "Major98",
+      "label": "每个偶数 n > 98，主弧实部 ≥ n / 144"
+    },
+    "hi": {
+      "goal": "Minor98",
+      "label": "每个偶数 n > 98，次弧实部 ≥ −n / 288"
+    }
+  }
+}

@@ -14,6 +14,7 @@ from desk_response import read_text
 from mols_workflow import register, transition, TERMINAL
 from mols_release_gate import checked_file, split, time_at, unique
 from parent_target import inspect_parent, verify_entry
+from parent_replay import desk_replays, load_plans, remember_replays
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -140,7 +141,7 @@ def load_initial_desk_state(desk_cfg: dict, directory=pathlib.Path(".")) -> dict
 
 
 def evaluate_desk(base_url: str, desk_cfg: dict, prev_desk_state: dict,
-                  directory=pathlib.Path(".")) -> tuple[dict, dict, list[dict]]:
+                  directory=pathlib.Path("."), replay_inputs=()) -> tuple[dict, dict, list[dict]]:
     slug = desk_cfg["slug"]
     code_desk, desk_doc = http_get_json(base_url, f"/api/v1/desks/{slug}")
     if code_desk != 200:
@@ -162,6 +163,7 @@ def evaluate_desk(base_url: str, desk_cfg: dict, prev_desk_state: dict,
         track_b_set.update(r.get("track_b_ids", []))
         watched.update(r.get("track_a_ids", []))
     watched.update(track_b_set)
+    watched.update(replay_inputs)
     parent = None
     if "parent_target" in desk_cfg:
         data = checked_file(desk_cfg["parent_target"], directory)
@@ -216,7 +218,9 @@ def evaluate_desk(base_url: str, desk_cfg: dict, prev_desk_state: dict,
                  or e["canonical_submission_id"] == curr.get("canonical_submission_id"))
             for e in entries.values()
         )
-        if changed or awaiting_identity:
+        # A plan can be enabled after the watcher already saw a result.
+        # Register its existing evidence idempotently without a new milestone.
+        if changed or awaiting_identity or (tid in replay_inputs and curr["status"] == "proved"):
             key = register(entries, {
                 "task_id": tid, "kind": "proof" if curr["status"] == "proved" else "refutation",
                 "statement_sha256": curr["statement_sha256"],
@@ -473,6 +477,22 @@ def render_markdown(report: dict) -> str:
                     f"- **NEW_TASK_SEEN** `{rec['id']}` (`status={rec['status']}`, `role={rec['role']}`, `pts_base={rec['points_base']}`)"
                 )
 
+    for desk in report["desks"]:
+        for trial in desk.get("parent_replays", []):
+            lines += ["", f"### {desk['slug']} / {trial['route']} · Local Lean rehearsal",
+                      f"- Goal: `{trial['target']}` · `{trial['status']}` · {trial['elapsed_s']}s (local only)"]
+            if trial.get("diagnostic"):
+                lines.append("- " + trial["diagnostic"].replace("\n", " "))
+            if trial["status"] == "unchanged":
+                lines.append(f"- Inputs unchanged. Lean last ran at {trial['last_checked_utc']}.")
+                continue
+            for name in trial["remaining"]:
+                info = trial["obligations"][name]
+                reason = trial["blocked"].get(name, "failed rehearsal")
+                lines.append(f"- {name} · {info['label']} · `{reason}`")
+            for key in ("used", "discharged", "reopened"):
+                if trial.get(key):
+                    lines.append(f"- {key}: " + ", ".join(trial[key]))
     pending = [(d["slug"], e) for d in report["desks"] for e in d["pending_reintegration"]]
     if pending:
         lines += ["", "## Pending Reintegration (not mathematical acceptance)"]
@@ -544,10 +564,14 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true", help="Inspect without updating watch-state.json or watch-history.jsonl")
     ops = ap.add_mutually_exclusive_group()
     ops.add_argument("--pending", action="store_true", help="List pending local reintegration; no network")
+    ops.add_argument("--replay", action="store_true", help="Run trusted local Lean plans on saved tasks or baseline; no network or writes")
+    ap.add_argument("--with-replay", action="store_true", help="Rehearse trusted local plans on input changes or local review")
     ops.add_argument("--reintegrate", help="Apply a local record JSON to existing watch-state; no network")
     args = ap.parse_args()
     if args.dry_run and args.reintegrate:
         ap.error("--dry-run does not allow updating reintegration")
+    if args.with_replay and (args.replay or args.pending):
+        ap.error("--with-replay is for polling or --reintegrate only")
 
     cfg_path = pathlib.Path(args.config)
     watch_dir = cfg_path.parent
@@ -558,6 +582,24 @@ def main() -> int:
 
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     base_url = cfg.get("base_url", "https://www.goldbach.tech")
+    if (args.replay or args.with_replay) and not any(d.get("parent_replays") for d in cfg.get("desks", [])):
+        ap.error("no parent_replays configured")
+
+    def local_state(desk, state):
+        saved = state.get("desks", {}).get(desk["slug"], {})
+        if "tasks" not in saved:
+            saved = {**load_initial_desk_state(desk, watch_dir), **saved}
+        if "parent_target" in desk:
+            doc = checked_file(desk["parent_target"], watch_dir)
+            owner, targets = split(json.loads(doc, object_pairs_hook=unique))
+            if owner not in (None, desk["slug"]) or len(targets) != 1 or targets[0].get("desk") != desk["slug"]:
+                raise ValueError("invalid local parent target")
+            current = inspect_parent(targets[0], [])
+            prior = saved.get("parent_target")
+            if prior and any(prior.get(k) != current[k] for k in ("id", "statement_sha256")):
+                raise ValueError("local parent version differs from saved watch state")
+            saved = dict(saved, parent_target=current)
+        return saved
 
     def state_bytes():
         return state_path.read_bytes() if state_path.exists() else b""
@@ -566,16 +608,31 @@ def main() -> int:
         request = json.loads(pathlib.Path(args.reintegrate).read_text(encoding="utf-8-sig"))
         if request.get("desk") not in {d["slug"] for d in cfg.get("desks", [])}:
             raise ValueError("desk is not in watch config")
+        raw = state_bytes()
+        state = json.loads(raw) if raw else {"schema_version": 1, "desks": {}}
+        result = local_reintegration(state_path, state, request)
+        if args.with_replay:
+            desk = next(d for d in cfg["desks"] if d["slug"] == request["desk"])
+            plans = load_plans(desk, watch_dir)
+            if not plans:
+                raise ValueError("no parent_replays configured for this desk")
+            trials = desk_replays(plans, local_state(desk, state), watch_dir)
+            result["parent_replays"] = trials
+            remember_replays(state["desks"][desk["slug"]], trials)
         with state_lock(state_path):
-            raw = state_bytes()
-            state = json.loads(raw) if raw else {"schema_version": 1, "desks": {}}
-            result = local_reintegration(state_path, state, request)
+            if state_bytes() != raw:
+                raise RuntimeError("watch-state changed during review; retry")
             atomic_json(state_path, state)
         print(json.dumps(result, ensure_ascii=False))
-        return 0
+        return int(any(r["status"] == "failed" for r in result.get("parent_replays", [])))
 
     start_state = state_bytes()
     state = json.loads(start_state) if start_state else {"schema_version": 1, "desks": {}}
+    if args.replay:
+        results = {d["slug"]: desk_replays(load_plans(d, watch_dir), local_state(d, state), watch_dir)
+                   for d in cfg["desks"] if d.get("parent_replays")}
+        print(json.dumps(results, ensure_ascii=False, indent=2))
+        return int(any(r["status"] == "failed" for group in results.values() for r in group))
     if args.pending:
         print(json.dumps({slug: {k: v for k, v in d.get("reintegrations", {}).items()
                                 if v["status"] not in TERMINAL}
@@ -593,7 +650,17 @@ def main() -> int:
         prev_desk_state = state.get("desks", {}).get(slug)
         if prev_desk_state is None or "tasks" not in prev_desk_state:
             prev_desk_state = {**load_initial_desk_state(desk_cfg, watch_dir), **(prev_desk_state or {})}
-        summary, updated_desk_state, triggers = evaluate_desk(base_url, desk_cfg, prev_desk_state, watch_dir)
+        plans = load_plans(desk_cfg, watch_dir) if args.with_replay else []
+        inputs = {n["task"]["id"] for p in plans for n in p["nodes"].values() if "task" in n}
+        summary, updated_desk_state, triggers = evaluate_desk(base_url, desk_cfg, prev_desk_state, watch_dir, inputs)
+        if plans:
+            previous = prev_desk_state.get("parent_replays", {})
+            updated_desk_state["parent_replays"] = previous
+            trials = desk_replays(plans, updated_desk_state, watch_dir, polling=True)
+            summary["parent_replays"] = trials
+            remember_replays(updated_desk_state, trials)
+        elif "parent_replays" in prev_desk_state:
+            updated_desk_state["parent_replays"] = prev_desk_state["parent_replays"]
         desk_summaries.append(summary)
         next_state["desks"][slug] = updated_desk_state
         all_triggers.extend(triggers)
@@ -643,16 +710,25 @@ def main() -> int:
                 for d in desk_summaries
             },
         }
+        for desk in desk_summaries:
+            if desk.get("parent_replays"):
+                hist_line["desks"][desk["slug"]]["parent_replays"] = [
+                    {k: r[k] for k in ("route", "plan_hash", "source_sha256", "checked_utc", "last_checked_utc",
+                                      "elapsed_s", "status", "remaining", "discharged", "reopened") if k in r}
+                    for r in desk["parent_replays"]
+                ]
         with history_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(hist_line, ensure_ascii=False) + "\n")
 
-    print(f"WATCH_OK checked_utc={report['checked_utc']} overall_action={overall_action} triggers={counts}")
+    failed = sum(r["status"] == "failed" for d in desk_summaries for r in d.get("parent_replays", []))
+    label = "WATCH_OK" if not failed else f"WATCH_OK REPLAY_FAILED={failed}"
+    print(f"{label} checked_utc={report['checked_utc']} overall_action={overall_action} triggers={counts}")
     for d in desk_summaries:
         print(
             f"  {d['slug']}: total={d['total_tasks']} proved={d['proved_tasks']} open={d['open_tasks']} "
             f"new_proved={len(d['newly_proved'])} new_refuted={len(d['newly_refuted'])} new_added={len(d['newly_added'])}"
         )
-    return 0
+    return int(bool(failed))
 
 
 if __name__ == "__main__":
