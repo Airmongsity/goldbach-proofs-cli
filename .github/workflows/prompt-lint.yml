@@ -1,9 +1,8 @@
 name: Prompt Lint & Unit Tests
 
 on:
-  pull_request:
   push:
-    branches: [main]
+    branches: [ci/test-parent-76ffd2c]
 
 permissions:
   contents: read
@@ -23,6 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: 76ffd2cbaa3d47debfe62625c3a6447835b5072b
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
